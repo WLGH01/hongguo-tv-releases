@@ -2,11 +2,11 @@
   "schema": 1,
   "variant": "standard",
   "package_name": "rocks.aston.hongguotv",
-  "version_code": 206,
-  "version_name": "0.2.206-tv.1",
+  "version_code": 207,
+  "version_name": "0.2.206-tv.2",
   "min_sdk": 23,
-  "size": 31583772,
-  "sha256": "7579f871272adab2645981e00a9b4ce5f49e939a8f0c1eedc2a65777f9e68ab3",
-  "download_url": "https://github.com/WLGH01/hongguo-tv-releases/releases/download/v0.2.206-tv.1/hongguo-tv-0.2.206-tv.1.apk",
-  "release_notes": "Android TV 定制版 0.2.206-tv.1\n\n基于 aston314/hongguo-tv v0.2.206，由 WLGH01 独立签名。\n标准版和 MPV 版均支持「设置 → 界面与导航 → 界面比例」。优化播放时的诊断采样和下一集预加载。\n减少密集弹幕的同屏数量和布局计算，可在「设置 → 弹幕 → 弹幕字号与透明度」调整透明度（0% 至 80%）。\n初次从其他签名切换时请先备份本地记录并卸载对应旧版，后续可通过应用内检查更新升级。\nMPV 版附带对应的第三方库源码及许可文件。"
+  "size": 31591964,
+  "sha256": "3fa5aa5b3079b847722c31fe4c7646d1fd79317d28f4901034416c03e180044a",
+  "download_url": "https://github.com/WLGH01/hongguo-tv-releases/releases/download/v0.2.206-tv.2/hongguo-tv-0.2.206-tv.2.apk",
+  "release_notes": "Android TV 定制版 0.2.206-tv.2\n\n基于 aston314/hongguo-tv v0.2.206，由 WLGH01 独立签名。\n优化播放期间的云同步，暂停、切集和退出播放时优先同步进度。每 90 秒检查跨设备观看进度，每 5 分钟全量同步，仍可在「我的」中立即同步。\n标准版和 MPV 版均支持「设置 → 界面与导航 → 界面比例」。优化播放时的诊断采样和下一集预加载。\n减少密集弹幕的同屏数量和布局计算，可在「设置 → 弹幕 → 弹幕字号与透明度」调整透明度（0% 至 80%）。\n初次从其他签名切换时请先备份本地记录并卸载对应旧版，后续可通过应用内检查更新升级。\nMPV 版附带对应的第三方库源码及许可文件。"
 }
