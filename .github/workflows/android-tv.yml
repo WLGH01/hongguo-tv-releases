@@ -1,0 +1,130 @@
+name: Android TV auto release
+on:
+  schedule:
+    - cron: '17 * * * *'
+  workflow_dispatch:
+    inputs:
+      rebuild:
+        description: Publish another TV revision of the same upstream release
+        type: boolean
+        default: false
+  push:
+    branches: [main]
+    paths: ['tv/**', '.github/workflows/android-tv.yml']
+permissions:
+  contents: read
+concurrency:
+  group: android-tv-publish
+  cancel-in-progress: false
+
+jobs:
+  plan:
+    if: github.repository == 'WLGH01/hongguo-tv-releases' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      version: ${{ steps.check.outputs.version }}
+      code: ${{ steps.check.outputs.code }}
+      upstream: ${{ steps.check.outputs.upstream }}
+      revision: ${{ steps.check.outputs.revision }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REBUILD: ${{ inputs.rebuild }}
+        run: python3 tv/plan.py
+  build:
+    needs: plan
+    if: needs.plan.outputs.version != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      TV_VERSION: ${{ needs.plan.outputs.version }}
+      TV_CODE: ${{ needs.plan.outputs.code }}
+      UPSTREAM: ${{ needs.plan.outputs.upstream }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: aston314/hongguo-tv
+          ref: refs/tags/v${{ env.UPSTREAM }}
+          path: src
+          persist-credentials: false
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.25.x'
+          cache-dependency-path: src/go.sum
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.13'
+      - name: Install SDK and NDK
+        run: |
+          for i in 1 2 3; do
+            if "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-36" "build-tools;35.0.0" "ndk;27.2.12479018"; then exit 0; fi
+            sleep 10
+          done
+          exit 1
+      - name: Cache pinned player dependencies
+        uses: actions/cache@v4
+        with:
+          path: |
+            src/tmp/mpv-deps
+            src/tmp/mpv-sources
+          key: mpv-${{ hashFiles('src/scripts/prepare_mpv.py', 'src/scripts/mpv_sources.json') }}
+      - name: Fetch libmpv assets for upstream checksum verification
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download v1.1.11 -R media-kit/libmpv-android-video-build \
+            -p default-arm64-v8a.jar -p default-armeabi-v7a.jar -p default-x86_64.jar \
+            -D src/tmp/mpv-deps --skip-existing || echo "Will retry via upstream fetcher"
+      - name: Apply patch, test and assemble both editions
+        run: bash tv/build.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: tv-build-${{ github.run_attempt }}
+          path: packages/
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 0
+  publish:
+    needs: [plan, build]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    env:
+      TV_VERSION: ${{ needs.plan.outputs.version }}
+      TV_CODE: ${{ needs.plan.outputs.code }}
+      UPSTREAM: ${{ needs.plan.outputs.upstream }}
+      REVISION: ${{ needs.plan.outputs.revision }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: tv-build-*
+          merge-multiple: true
+          path: packages
+      - name: Sign and check both APKs
+        env:
+          KEYSTORE: ${{ secrets.HGTV_KEYSTORE }}
+          STOREPASS: ${{ secrets.HGTV_STOREPASS }}
+        run: |
+          test -x "$ANDROID_HOME/build-tools/35.0.0/apksigner" || "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "build-tools;35.0.0"
+          python3 tv/sign.py
+      - name: Publish and advance update channels
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash tv/publish.sh

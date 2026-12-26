@@ -1,0 +1,1101 @@
+diff --git a/android/app/build.gradle b/android/app/build.gradle
+index 4eb9a0c..9b0abbc 100644
+--- a/android/app/build.gradle
++++ b/android/app/build.gradle
+@@ -52,5 +52,5 @@ android {
+             minSdk 23
+             versionCode mpvVersionCode
+-            resValue "string", "app_name", "红果短剧"
++            resValue "string", "app_name", "红果短剧 MPV"
+             buildConfigField "String", "VARIANT_ID", '"mpv"'
+             buildConfigField "String", "PLAYER_ENGINE", '"mpv"'
+diff --git a/android/app/src/main/java/rocks/aston/hongguotv/MainActivity.java b/android/app/src/main/java/rocks/aston/hongguotv/MainActivity.java
+index fa2398f..ba3efe1 100644
+--- a/android/app/src/main/java/rocks/aston/hongguotv/MainActivity.java
++++ b/android/app/src/main/java/rocks/aston/hongguotv/MainActivity.java
+@@ -126,4 +126,8 @@ public class MainActivity extends Activity {
+         settings.setJavaScriptEnabled(true);
+         settings.setDomStorageEnabled(true);
++        // Honor <meta name="viewport"> so the user-configurable UI scale works
++        // cleanly across TV densities while keeping 100% identical to default.
++        settings.setUseWideViewPort(true);
++        settings.setLoadWithOverviewMode(true);
+         // Fetch UI assets from the core embedded in this APK after updates.
+         settings.setCacheMode(WebSettings.LOAD_NO_CACHE);
+diff --git a/android/app/src/main/java/rocks/aston/hongguotv/PlaybackPreferences.java b/android/app/src/main/java/rocks/aston/hongguotv/PlaybackPreferences.java
+index be2fa36..01dd78d 100644
+--- a/android/app/src/main/java/rocks/aston/hongguotv/PlaybackPreferences.java
++++ b/android/app/src/main/java/rocks/aston/hongguotv/PlaybackPreferences.java
+@@ -3,4 +3,5 @@ package rocks.aston.hongguotv;
+ import android.content.Context;
+ import android.content.SharedPreferences;
++import android.util.DisplayMetrics;
+ import android.webkit.JavascriptInterface;
+ import java.util.Locale;
+@@ -8,7 +9,9 @@ import java.util.Locale;
+ /** Local UI and playback settings survive restarts even when the core port changes. */
+ final class PlaybackPreferences {
++    private final Context appContext;
+     private final SharedPreferences preferences;
+ 
+     PlaybackPreferences(Context context) {
++        appContext = context.getApplicationContext() != null ? context.getApplicationContext() : context;
+         preferences = context.getSharedPreferences("playback", Context.MODE_PRIVATE);
+     }
+@@ -40,4 +43,26 @@ final class PlaybackPreferences {
+     }
+ 
++    @JavascriptInterface
++    public String readUiScale() {
++        return UiScalePolicy.normalize(preferences.getString("uiScale", UiScalePolicy.DEFAULT_SCALE));
++    }
++
++    @JavascriptInterface
++    public void writeUiScale(String value) {
++        if (!UiScalePolicy.valid(value)) {
++            throw new IllegalArgumentException("invalid UI scale");
++        }
++        if (!preferences.edit().putString("uiScale", value).commit()) {
++            throw new IllegalStateException("UI scale was not saved");
++        }
++    }
++
++    @JavascriptInterface
++    public int readDisplayWidthDp() {
++        DisplayMetrics metrics = appContext.getResources().getDisplayMetrics();
++        if (metrics == null) return 0;
++        return UiScalePolicy.displayWidthDp(metrics.widthPixels, metrics.density);
++    }
++
+     @JavascriptInterface
+     public String readStartupPage() {
+diff --git a/android/app/src/main/java/rocks/aston/hongguotv/PlayerBridge.java b/android/app/src/main/java/rocks/aston/hongguotv/PlayerBridge.java
+index a6a8937..c9bf911 100644
+--- a/android/app/src/main/java/rocks/aston/hongguotv/PlayerBridge.java
++++ b/android/app/src/main/java/rocks/aston/hongguotv/PlayerBridge.java
+@@ -79,6 +79,8 @@ final class PlayerBridge implements NativePlayerAdapter {
+             if(!target.live&&target.clock.observe(position,SystemClock.elapsedRealtime(),player.isPlaying()&&!background))fail(target,"clock",0);
+             else{
+-                updateDiagnostic(target,diagnosticFields.optString("state","playing"));
+-                web.evaluateJavascript("window.HongguoNativePlayback&&window.HongguoNativePlayback.progress("+JSONObject.quote(target.id)+","+position+","+Math.max(0,duration)+")",null);
++                if(SystemClock.elapsedRealtime()-target.lastDiagnosticAt>=3000)
++                    updateDiagnostic(target,diagnosticFields.optString("state","playing"));
++                long bufferedAhead=Math.max(0,player.getBufferedPosition()-position);
++                web.evaluateJavascript("window.HongguoNativePlayback&&window.HongguoNativePlayback.progress("+JSONObject.quote(target.id)+","+position+","+Math.max(0,duration)+","+bufferedAhead+")",null);
+             }
+         }handler.postDelayed(this,500);
+@@ -99,5 +101,5 @@ final class PlayerBridge implements NativePlayerAdapter {
+         int decoderAttempt;
+         boolean wantsPlay = true, firstFrame;
+-        long position;
++        long position, lastDiagnosticAt;
+         boolean triedSoftwareHevcFallback;
+         boolean forceSoftwareHevc;
+@@ -626,4 +628,5 @@ final class PlayerBridge implements NativePlayerAdapter {
+             }
+             diagnostic=diagnosticFields.toString();
++            target.lastDiagnosticAt=SystemClock.elapsedRealtime();
+         }catch(Exception ignored){}
+     }
+diff --git a/android/app/src/main/java/rocks/aston/hongguotv/UiScalePolicy.java b/android/app/src/main/java/rocks/aston/hongguotv/UiScalePolicy.java
+new file mode 100644
+index 0000000..03d2e9e
+--- /dev/null
++++ b/android/app/src/main/java/rocks/aston/hongguotv/UiScalePolicy.java
+@@ -0,0 +1,28 @@
++package rocks.aston.hongguotv;
++
++/** Allowed Android WebView UI scale percentages (100 = default device density). */
++final class UiScalePolicy {
++    static final String DEFAULT_SCALE = "100";
++    private static final String[] SUPPORTED = {"60", "70", "75", "80", "85", "90", "100", "115"};
++
++    private UiScalePolicy() {}
++
++    static boolean valid(String value) {
++        if (value == null) return false;
++        for (String item : SUPPORTED) {
++            if (item.equals(value)) return true;
++        }
++        return false;
++    }
++
++    static String normalize(String value) {
++        return valid(value) ? value : DEFAULT_SCALE;
++    }
++
++    static int displayWidthDp(int widthPixels, float density) {
++        if (widthPixels <= 0 || Float.isNaN(density) || Float.isInfinite(density) || density <= 0f) {
++            return 0;
++        }
++        return Math.round(widthPixels / density);
++    }
++}
+diff --git a/android/app/src/main/java/rocks/aston/hongguotv/UpdatePolicy.java b/android/app/src/main/java/rocks/aston/hongguotv/UpdatePolicy.java
+index abf7322..a7ec472 100644
+--- a/android/app/src/main/java/rocks/aston/hongguotv/UpdatePolicy.java
++++ b/android/app/src/main/java/rocks/aston/hongguotv/UpdatePolicy.java
+@@ -7,5 +7,5 @@ import java.util.Locale;
+ /** Rules shared by checking, downloading and the final installer hand-off. */
+ final class UpdatePolicy {
+-    static final String REPOSITORY = "aston314/hongguo-tv-releases";
++    static final String REPOSITORY = "WLGH01/hongguo-tv-releases";
+     static String manifestUrl(String variant) {
+         return "https://raw.githubusercontent.com/" + REPOSITORY + "/main/" +
+diff --git a/android/app/src/mpv/java/rocks/aston/hongguotv/MpvPlayerBridge.java b/android/app/src/mpv/java/rocks/aston/hongguotv/MpvPlayerBridge.java
+index a182a8e..94b3641 100644
+--- a/android/app/src/mpv/java/rocks/aston/hongguotv/MpvPlayerBridge.java
++++ b/android/app/src/mpv/java/rocks/aston/hongguotv/MpvPlayerBridge.java
+@@ -66,5 +66,5 @@ public final class MpvPlayerBridge implements NativePlayerAdapter, SurfaceHolder
+         int greenProbes, greenStreak, stallStrikes;
+         long dropSampleAt, dropBase;
+-        long position, duration;
++        long position, duration, lastDiagnosticAt;
+         long loadRequestedAt, fileLoadedAt, outputReadyAt;
+         long surfaceEpoch = -1;
+@@ -130,6 +130,6 @@ public final class MpvPlayerBridge implements NativePlayerAdapter, SurfaceHolder
+                 if ("mediacodec-copy".equals(hardware)) {
+                     target.player.requestMediaCodecSample();
+-                    updateDiagnostic(target, null);
+                 }
++                updateDiagnostic(target, null);
+             });
+         });
+@@ -784,5 +784,5 @@ public final class MpvPlayerBridge implements NativePlayerAdapter, SurfaceHolder
+                 guarded(target, () -> {
+                     // Only read the clock/idle flag in this bounded window;
+-                    // keep the full diagnostics and steady progress at 500ms.
++                    // keep steady progress at 500ms, independent of diagnostics.
+                     Double position = active.getPropertyDouble("time-pos");
+                     boolean running = Boolean.FALSE.equals(active.getPropertyBoolean("core-idle"));
+@@ -821,6 +821,10 @@ public final class MpvPlayerBridge implements NativePlayerAdapter, SurfaceHolder
+         if (position != null && finite(position)) target.position = Math.max(0, Math.round(position * 1000));
+         if (duration != null && finite(duration)) target.duration = Math.max(0, Math.round(duration * 1000));
+-        updateDiagnostic(target, null);
+-        web.evaluateJavascript("window.HongguoNativePlayback&&window.HongguoNativePlayback.progress(" + JSONObject.quote(target.id) + "," + target.position + "," + target.duration + ")", null);
++        // Full snapshots cross JNI for dozens of properties on the UI thread.
++        // Keep events and manual refresh immediate, separate from clock updates.
++        if (SystemClock.uptimeMillis() - target.lastDiagnosticAt >= 3000) updateDiagnostic(target, null);
++        Double cache = target.player.getPropertyDouble("demuxer-cache-duration");
++        long bufferedAhead = cache != null && finite(cache) && cache >= 0 ? Math.round(cache * 1000) : -1;
++        web.evaluateJavascript("window.HongguoNativePlayback&&window.HongguoNativePlayback.progress(" + JSONObject.quote(target.id) + "," + target.position + "," + target.duration + "," + bufferedAhead + ")", null);
+     }
+     private void updateDiagnostic(Session target, JSONObject detail) {
+@@ -898,4 +902,5 @@ public final class MpvPlayerBridge implements NativePlayerAdapter, SurfaceHolder
+             if (!target.errorKind.isEmpty()) fields.put("error_kind", target.errorKind).put("error_code", target.errorCode);
+             diagnostic = fields.toString();
++            target.lastDiagnosticAt = SystemClock.uptimeMillis();
+         } catch (Exception ignored) {}
+     }
+diff --git a/android/app/src/test/java/rocks/aston/hongguotv/UiScalePolicyTest.java b/android/app/src/test/java/rocks/aston/hongguotv/UiScalePolicyTest.java
+new file mode 100644
+index 0000000..77fb4a8
+--- /dev/null
++++ b/android/app/src/test/java/rocks/aston/hongguotv/UiScalePolicyTest.java
+@@ -0,0 +1,29 @@
++package rocks.aston.hongguotv;
++
++import org.junit.Test;
++import static org.junit.Assert.*;
++
++public class UiScalePolicyTest {
++    @Test public void missingAndInvalidScalesFallBackToDefault() {
++        for (String value : new String[]{null, "", "50", "100%", "125", "auto", "0", "-75"}) {
++            assertFalse(UiScalePolicy.valid(value));
++            assertEquals("100", UiScalePolicy.normalize(value));
++        }
++        for (String value : new String[]{"60", "70", "75", "80", "85", "90", "100", "115"}) {
++            assertTrue(UiScalePolicy.valid(value));
++            assertEquals(value, UiScalePolicy.normalize(value));
++        }
++    }
++
++    @Test public void displayWidthDpValidatesMetricsAndComputesDipWidth() {
++        assertEquals(960, UiScalePolicy.displayWidthDp(1920, 2.0f));
++        assertEquals(960, UiScalePolicy.displayWidthDp(3840, 4.0f));
++        assertEquals(1280, UiScalePolicy.displayWidthDp(3840, 3.0f));
++        assertEquals(853, UiScalePolicy.displayWidthDp(1280, 1.5f));
++        assertEquals(0, UiScalePolicy.displayWidthDp(0, 2.0f));
++        assertEquals(0, UiScalePolicy.displayWidthDp(-1920, 2.0f));
++        assertEquals(0, UiScalePolicy.displayWidthDp(1920, 0f));
++        assertEquals(0, UiScalePolicy.displayWidthDp(1920, Float.NaN));
++        assertEquals(0, UiScalePolicy.displayWidthDp(1920, Float.POSITIVE_INFINITY));
++    }
++}
+diff --git a/android/app/src/test/java/rocks/aston/hongguotv/UpdatePolicyTest.java b/android/app/src/test/java/rocks/aston/hongguotv/UpdatePolicyTest.java
+index 64602e2..8f2a080 100644
+--- a/android/app/src/test/java/rocks/aston/hongguotv/UpdatePolicyTest.java
++++ b/android/app/src/test/java/rocks/aston/hongguotv/UpdatePolicyTest.java
+@@ -10,5 +10,5 @@ public class UpdatePolicyTest {
+         String pkg = "rocks.aston.hongguotv.android5test";
+         String sha = new String(new char[64]).replace('\0', 'a');
+-        String url = "https://github.com/aston314/hongguo-tv-releases/releases/download/v0.2.150/hongguo-tv-android5-0.2.150.apk";
++        String url = "https://github.com/WLGH01/hongguo-tv-releases/releases/download/v0.2.150/hongguo-tv-android5-0.2.150.apk";
+         UpdatePolicy.validateVariant("android5", "android5", pkg, 21);
+         UpdatePolicy.validate(pkg, 149, "0.2.150", 21, 100, sha, url, pkg, 1, "0.2.136-android5-test.1");
+@@ -31,6 +31,6 @@ public class UpdatePolicyTest {
+     }
+     @Test public void editionsUseIndependentChannelsAndCannotCrossInstall() {
+-        assertTrue(UpdatePolicy.manifestUrl("standard").endsWith("/update.json"));
+-        assertTrue(UpdatePolicy.manifestUrl("mpv").endsWith("/update-mpv.json"));
++        assertEquals("https://raw.githubusercontent.com/WLGH01/hongguo-tv-releases/main/update.json", UpdatePolicy.manifestUrl("standard"));
++        assertEquals("https://raw.githubusercontent.com/WLGH01/hongguo-tv-releases/main/update-mpv.json", UpdatePolicy.manifestUrl("mpv"));
+         UpdatePolicy.validateVariant("standard", "", "rocks.aston.hongguotv", 23);
+         UpdatePolicy.validateVariant("mpv", "mpv", "rocks.aston.hongguotv.mpv", 23);
+@@ -41,5 +41,5 @@ public class UpdatePolicyTest {
+             catch (IllegalArgumentException expected) { /* expected */ }
+         }
+-        String url = "https://github.com/aston314/hongguo-tv-releases/releases/download/v0.2.47/hongguo-tv-mpv-0.2.47.apk";
++        String url = "https://github.com/WLGH01/hongguo-tv-releases/releases/download/v0.2.47/hongguo-tv-mpv-0.2.47.apk";
+         String sha = new String(new char[64]).replace('\0', 'a');
+         UpdatePolicy.validate("rocks.aston.hongguotv.mpv", 2, "0.2.47", 23, 100, sha, url, "rocks.aston.hongguotv.mpv", 1, "0.2.46");
+@@ -77,5 +77,5 @@ public class UpdatePolicyTest {
+     }
+     @Test public void manifestRejectsForeignOrMutableDownloadTargets() {
+-        String url = "https://github.com/aston314/hongguo-tv-releases/releases/download/v0.2.7/hongguo-tv-0.2.7.apk";
++        String url = "https://github.com/WLGH01/hongguo-tv-releases/releases/download/v0.2.7/hongguo-tv-0.2.7.apk";
+         UpdatePolicy.validate("app", 9, "0.2.7", 23, 100, new String(new char[64]).replace('\0', 'a'), url, "app", 8, "0.2.6");
+         for (String bad : new String[]{url.replace("github.com", "github.com.evil.test"), url.replace("download/v0.2.7", "latest/download"), url + "?token=x", url.replace("hongguo-tv-releases", "private-source")}) {
+@@ -87,9 +87,9 @@ public class UpdatePolicyTest {
+         String sha = new String(new char[64]).replace('\0', 'a');
+         for (String name : new String[]{"0.2.6", "0.2.8"}) {
+-            String url = "https://github.com/aston314/hongguo-tv-releases/releases/download/v" + name + "/hongguo-tv-" + name + ".apk";
++            String url = "https://github.com/WLGH01/hongguo-tv-releases/releases/download/v" + name + "/hongguo-tv-" + name + ".apk";
+             try { UpdatePolicy.validate("app", name.equals("0.2.6") ? 8 : 9, name, 23, 100, sha, url, "app", 9, "0.2.7"); fail("stale metadata accepted"); }
+             catch (IllegalArgumentException expected) { /* Try the next transport. */ }
+         }
+-        String url = "https://github.com/aston314/hongguo-tv-releases/releases/download/v0.2.7/hongguo-tv-0.2.7.apk";
++        String url = "https://github.com/WLGH01/hongguo-tv-releases/releases/download/v0.2.7/hongguo-tv-0.2.7.apk";
+         UpdatePolicy.validate("app", 9, "0.2.7", 23, 100, sha, url, "app", 9, "0.2.7");
+     }
+diff --git a/core/cmd/hongguotv/ui/app.css b/core/cmd/hongguotv/ui/app.css
+index de22552..f7e6145 100644
+--- a/core/cmd/hongguotv/ui/app.css
++++ b/core/cmd/hongguotv/ui/app.css
+@@ -20,4 +20,5 @@ button:focus { outline: none; }
+ 
+ .app-shell { display: flex; width: 100vw; height: 100vh; min-width: 960px; min-height: 540px; background: #0c0d12; }
++html.ui-scaled .app-shell { min-width: 0; min-height: 0; }
+ .sidebar { display: flex; flex: 0 0 200px; flex-direction: column; overflow-y: auto; min-height: 0; padding: 20px 15px 16px; background: #15151c; border-right: 1px solid rgba(255,255,255,.04); scrollbar-width: none; }
+ .sidebar::-webkit-scrollbar { display: none; }
+diff --git a/core/cmd/hongguotv/ui/app.js b/core/cmd/hongguotv/ui/app.js
+index bc43658..32f1a04 100644
+--- a/core/cmd/hongguotv/ui/app.js
++++ b/core/cmd/hongguotv/ui/app.js
+@@ -71,4 +71,5 @@
+     recommendationDirection: '.recommendation-direction-action',
+     sidebarDisplay: '.sidebar-display-action',
++    uiScale: '.ui-scale-action',
+     startupPage: '.startup-page-action',
+     autoCinema: '.auto-cinema-action',
+@@ -187,4 +188,27 @@
+     }
+   });
++  var uiScaleCard = document.getElementById('ui-scale-settings');
++  var uiScaleSettings = window.HongguoUiScale ? window.HongguoUiScale.create({
++    storage: sidebarStorage,
++    bridge: window.HongguoTVPreferences,
++    render: function (data) {
++      if (uiScaleCard) uiScaleCard.classList.toggle('is-hidden', !data.supported);
++      document.querySelectorAll('.ui-scale-action').forEach(function (button) {
++        var selected = button.getAttribute('data-scale') === data.scale;
++        button.classList.toggle('account-primary', selected);
++        button.setAttribute('aria-pressed', selected ? 'true' : 'false');
++      });
++      var state = document.getElementById('ui-scale-state');
++      if (state) {
++        state.textContent = data.scale === '100'
++          ? uiText('settings.uiScaleCurrentDefault', '当前比例：100%（默认）')
++          : uiText('settings.uiScaleCurrent', '当前比例：{scale}%', { scale: data.scale });
++      }
++    },
++    onApplied: function () {
++      syncNativePlayerBounds();
++      if (typeof watchingReturn !== 'undefined' && watchingReturn && watchingReturn.layout) watchingReturn.layout();
++    }
++  }) : null;
+   var startupPageSettings = window.HongguoStartupPage.create({
+     storage: sidebarStorage,
+@@ -1054,13 +1078,14 @@
+     }
+     var layer = document.getElementById('danmaku-layer'); var last = danmakuLast;
+-    var layout = danmakuLaneLayout(layer);
+-    if (!layout.count) return;
+-    var lane = -2;
+-    danmakuRows.forEach(function (item) {
+-      if (item.shown || item.offset_ms > now || now - last < 700 || layer.children.length >= 8) return;
+-      if (item.offset_ms < now - 2000) { item.shown = true; return; }
+-      if (lane === -2) lane = availableDanmakuLane(layer, layout);
+-      if (lane < 0) return;
+-      item.shown = true; last = now; danmakuLast = now;
++    if (!danmakuRows.length || now - last < 700 || layer.children.length >= 8) return;
++    // Only measure the overlay when a comment is due.
++    danmakuRows.some(function (item) {
++      if (item.shown || item.offset_ms > now) return false;
++      if (item.offset_ms < now - 2000) { item.shown = true; return false; }
++      var layout = danmakuLaneLayout(layer);
++      if (!layout.count) return true;
++      var lane = availableDanmakuLane(layer, layout);
++      if (lane < 0) return true;
++      item.shown = true; danmakuLast = now;
+       var line = HongguoDanmakuContent.createLine(document, item, HongguoEngagement.countText);
+       line.style.fontSize = layout.font + 'px';
+@@ -1068,4 +1093,5 @@
+       danmakuLane = lane + 1;
+       line.addEventListener('animationend', function () { line.remove(); }); layer.appendChild(line);
++      return true;
+     });
+   }
+@@ -1388,4 +1414,5 @@
+     if (element.classList.contains('recommendation-direction-action')) return 'recommendationDirection';
+     if (element.classList.contains('sidebar-display-action')) return 'sidebarDisplay';
++    if (element.classList.contains('ui-scale-action')) return 'uiScale';
+     if (element.classList.contains('startup-page-action')) return 'startupPage';
+     if (element.classList.contains('auto-cinema-action')) return 'autoCinema';
+@@ -2059,4 +2086,10 @@
+       if (direction === 'left' || direction === 'right') return moveWithinZone(zone, current, direction) || (direction === 'left' ? activeSidebar() : null);
+       if (direction === 'up') return firstVisible('#playback-repair-check') || firstVisible('#playback-repair-toggle') || firstVisible('.announcement-action') || activeSidebar();
++      if (direction === 'down') return firstVisible('.ui-scale-action[aria-pressed="true"]') || firstVisible('.ui-scale-action') || firstVisible('.startup-page-action[aria-pressed="true"]') || firstVisible('.startup-page-action') || firstVisible('.locale-action[aria-pressed="true"]') || firstVisible('.locale-action');
++      return null;
++    }
++    if (zone === 'uiScale') {
++      if (direction === 'left' || direction === 'right') return moveWithinZone(zone, current, direction) || (direction === 'left' ? activeSidebar() : null);
++      if (direction === 'up') return selectedSidebarDisplay() || activeSidebar();
+       if (direction === 'down') return firstVisible('.startup-page-action[aria-pressed="true"]') || firstVisible('.startup-page-action') || firstVisible('.locale-action[aria-pressed="true"]') || firstVisible('.locale-action');
+       return null;
+@@ -2064,5 +2097,5 @@
+     if (zone === 'startupPage') {
+       if (direction === 'left' || direction === 'right') return moveWithinZone(zone, current, direction) || (direction === 'left' ? activeSidebar() : null);
+-      if (direction === 'up') return selectedSidebarDisplay() || activeSidebar();
++      if (direction === 'up') return firstVisible('.ui-scale-action[aria-pressed="true"]') || firstVisible('.ui-scale-action') || selectedSidebarDisplay() || activeSidebar();
+       if (direction === 'down') return firstVisible('.locale-action[aria-pressed="true"]') || firstVisible('.locale-action') || firstVisible('.recommendation-direction-action[aria-pressed="true"]') || firstVisible('.recommendation-direction-action') || firstVisible('.auto-cinema-action') || firstVisible('.webos-audio-action') || firstVisible('.portrait-background-action[aria-pressed="true"]') || firstVisible('.portrait-background-action') || firstVisible('.danmaku-region-action[aria-pressed="true"]') || firstVisible('.danmaku-region-action') || firstVisible('.danmaku-size-action[aria-pressed="true"]') || firstVisible('.danmaku-size-action') || firstVisible('.episode-prefetch-action[aria-pressed="true"]') || firstVisible('.episode-prefetch-action') || selectedStandardPlayback() || firstVisible('.playback-mode-action[aria-pressed="true"]') || firstVisible('.playback-mode-action') || firstVisible('.windows-playback-action[aria-pressed="true"]') || firstVisible('.windows-playback-action') || firstVisible('.desktop-mini-titlebar-action') || firstVisible('.app-update-action');
+       return null;
+@@ -5428,5 +5461,10 @@
+   function playbackEngineName() {
+     try {
+-      return window.HongguoNativePlayer && window.HongguoNativePlayer.engine ? window.HongguoNativePlayer.engine() : '';
++      // The Android flavor is fixed for this page. Skip synchronous bridge
++      // calls on every timeupdate while keeping decoder choices dynamic.
++      if (playbackEngineName.androidEngine) return playbackEngineName.androidEngine;
++      var engine = window.HongguoNativePlayer && window.HongguoNativePlayer.engine ? window.HongguoNativePlayer.engine() : '';
++      if (engine === 'webview_media3' || engine === 'mpv') playbackEngineName.androidEngine = engine;
++      return engine;
+     } catch (ignored) { return ''; }
+   }
+@@ -5434,5 +5472,5 @@
+     try {
+       var native = window.HongguoNativePlayer;
+-      if (!native || typeof native.engine !== 'function' || native.engine() !== 'mpv') return 'default';
++      if (!native || playbackEngineName() !== 'mpv') return 'default';
+       return typeof native.decoderMode === 'function' && native.decoderMode() === 'mpv_software' ? 'software' : 'auto';
+     } catch (ignored) { return 'default'; }
+@@ -5661,4 +5699,20 @@
+     if (!playback) return;
+     var mode = typeof effectiveEpisodePrefetchMode === 'function' ? effectiveEpisodePrefetchMode() : 'range';
++    if (typeof androidShell !== 'undefined' && androidShell) {
++      if (video.paused || video.ended || video.seeking || !playback.stableSince ||
++          (playback.presentation && playback.presentation.waiting)) return;
++      // Use wall-clock seconds at the current speed. Leave completed downloads
++      // alone, and allow handoff when the current file is buffered to the end.
++      var ahead = video.bufferedAhead;
++      var rate = Number(video.playbackRate) || 1;
++      if (typeof ahead === 'number' && ahead >= 0 && ahead + .25 < video.duration - video.currentTime) {
++        if (ahead < 1.5 * rate && mode === 'full' && !playback.prefetchStarved) {
++          episodePrefetch.cancelPending('full');
++          playback.prefetchStarved = true;
++        }
++        if (ahead < (mode === 'full' ? 6 : 3) * rate) return;
++      }
++      playback.prefetchStarved = false;
++    }
+     episodePrefetch.maybe({ item: playback.item, series_id: playback.item.series_id, vid: playback.vid,
+       episode: playback.episode, quality: playbackPreferences.quality, generation: playback.generation, owner: accountEpoch,
+@@ -5677,4 +5731,6 @@
+       // Warm only the next episode's artwork. This shares the engagement
+       // cache with the normal render and never changes the visible counts.
++      if (playback.warmedTarget === prepared.target) return;
++      playback.warmedTarget = prepared.target;
+       var target = { series_id: prepared.target.series_id, vid: prepared.target.vid };
+       var targetEpisode = prepared.target.episode;
+@@ -6140,9 +6196,14 @@
+     if (advancing) {
+       clearRangeStallTimer();
++      var wasWaiting = presentation.waiting;
+       presentation.waiting = false;
+       presentation.progressed = true;
+       if (!playback.started) markPlaybackStarted(playback);
+       else if (!playback.stableSince) playback.stableSince = Date.now();
+-      if (!document.getElementById('hero').classList.contains('is-preparing-video')) setPlayerStatus('');
++      if (!document.getElementById('hero').classList.contains('is-preparing-video')) {
++        var status = document.getElementById('player-status');
++        // A delayed reveal can be pending while the loading panel is hidden.
++        if (wasWaiting || (status && (status.classList.contains('is-loading') || !status.classList.contains('is-hidden')))) setPlayerStatus('');
++      }
+     }
+     finishPlaybackPreparation(playback);
+@@ -10195,4 +10256,9 @@
+     });
+   });
++  document.querySelectorAll('.ui-scale-action').forEach(function (button) {
++    button.addEventListener('click', function () {
++      if (!uiScaleSettings || !uiScaleSettings.choose(button.getAttribute('data-scale'))) showNotice(uiText('settings.saveFailed', '设置未能保存，请重试。'));
++    });
++  });
+   document.querySelectorAll('.startup-page-action').forEach(function (button) {
+     button.addEventListener('click', function () {
+@@ -10759,4 +10825,13 @@
+     } catch (error) { initialHomeProgram = null; }
+     if (initialHomeProgram && window.HongguoTV.openHomeProgram(initialHomeProgram)) return;
++    var restoreSettingsFocus = window.HongguoUiScale ? window.HongguoUiScale.consumeRestoreFocus(window.sessionStorage) : '';
++    if (restoreSettingsFocus) {
++      var settingsNav = document.querySelector('.side-item[data-page="settings"]');
++      if (settingsNav) {
++        activatePage(settingsNav);
++        goFocus(document.querySelector('[data-focus="' + restoreSettingsFocus + '"]') || activeSidebar());
++        return;
++      }
++    }
+     var page = startupPageSettings.page();
+     var target = page !== 'recommend' && document.querySelector('.side-item[data-page="' + page + '"]');
+diff --git a/core/cmd/hongguotv/ui/index.html b/core/cmd/hongguotv/ui/index.html
+index daef3d0..48fa845 100644
+--- a/core/cmd/hongguotv/ui/index.html
++++ b/core/cmd/hongguotv/ui/index.html
+@@ -6,4 +6,5 @@
+   <title data-i18n="app.name">红果短剧</title>
+   <script src="/compat.js"></script>
++  <script src="/ui-scale.js"></script>
+   <script src="/locales/zh-CN.js"></script>
+   <script src="/locales/zh-TW.js"></script>
+@@ -417,4 +418,19 @@
+           <p id="sidebar-display-state" role="status" aria-live="polite"></p>
+         </div>
++        <div class="settings-card app-update-card is-hidden" id="ui-scale-settings" data-settings-group="interface">
++          <h2 data-i18n="settings.uiScale">界面比例</h2>
++          <p data-i18n="settings.uiScaleDescription">调整整体界面与文字显示大小。适合电视界面偏大或偏小时调节，不影响视频画质。</p>
++          <div class="app-update-actions ui-scale-actions">
++            <button class="ui-scale-action account-action" id="ui-scale-60" data-scale="60" data-focus="ui-scale-60" aria-pressed="false" data-i18n="settings.uiScale60">60%</button>
++            <button class="ui-scale-action account-action" id="ui-scale-70" data-scale="70" data-focus="ui-scale-70" aria-pressed="false" data-i18n="settings.uiScale70">70%</button>
++            <button class="ui-scale-action account-action" id="ui-scale-75" data-scale="75" data-focus="ui-scale-75" aria-pressed="false" data-i18n="settings.uiScale75">75%</button>
++            <button class="ui-scale-action account-action" id="ui-scale-80" data-scale="80" data-focus="ui-scale-80" aria-pressed="false" data-i18n="settings.uiScale80">80%</button>
++            <button class="ui-scale-action account-action" id="ui-scale-85" data-scale="85" data-focus="ui-scale-85" aria-pressed="false" data-i18n="settings.uiScale85">85%</button>
++            <button class="ui-scale-action account-action" id="ui-scale-90" data-scale="90" data-focus="ui-scale-90" aria-pressed="false" data-i18n="settings.uiScale90">90%</button>
++            <button class="ui-scale-action account-action" id="ui-scale-100" data-scale="100" data-focus="ui-scale-100" aria-pressed="true" data-i18n="settings.uiScale100">100% 默认</button>
++            <button class="ui-scale-action account-action" id="ui-scale-115" data-scale="115" data-focus="ui-scale-115" aria-pressed="false" data-i18n="settings.uiScale115">115%</button>
++          </div>
++          <p id="ui-scale-state" role="status" aria-live="polite"></p>
++        </div>
+         <div class="settings-card app-update-card" id="startup-page-settings" data-settings-group="interface">
+           <h2 data-i18n="settings.startupPage">启动页面</h2>
+diff --git a/core/cmd/hongguotv/ui/locales/ja-JP.js b/core/cmd/hongguotv/ui/locales/ja-JP.js
+index e0eb065..ef6e64d 100644
+--- a/core/cmd/hongguotv/ui/locales/ja-JP.js
++++ b/core/cmd/hongguotv/ui/locales/ja-JP.js
+@@ -527,4 +527,16 @@
+   "settings.sidebarExpanded": "展開表示",
+   "settings.sidebarIcons": "アイコンのみ",
++  "settings.uiScale": "画面スケーリング",
++  "settings.uiScaleDescription": "画面全体と文字の表示サイズを調整します。テレビ画面で大きすぎる・小さすぎる場合に調整でき、映像画質には影響しません。",
++  "settings.uiScale60": "60%",
++  "settings.uiScale70": "70%",
++  "settings.uiScale75": "75%",
++  "settings.uiScale80": "80%",
++  "settings.uiScale85": "85%",
++  "settings.uiScale90": "90%",
++  "settings.uiScale100": "100% 標準",
++  "settings.uiScale115": "115%",
++  "settings.uiScaleCurrent": "現在の倍率：{scale}%",
++  "settings.uiScaleCurrentDefault": "現在の倍率：100%（標準）",
+   "settings.autoCinema": "再生中はサイドバーを非表示",
+   "settings.autoCinemaDescription": "カードから単一作品を再生すると左側メニューを隠します。再生コントロールと自動非表示は既存の動作を維持し、おすすめページには適用されません。",
+diff --git a/core/cmd/hongguotv/ui/locales/zh-CN.js b/core/cmd/hongguotv/ui/locales/zh-CN.js
+index 7739982..c79a9e5 100644
+--- a/core/cmd/hongguotv/ui/locales/zh-CN.js
++++ b/core/cmd/hongguotv/ui/locales/zh-CN.js
+@@ -530,4 +530,16 @@
+     'settings.sidebarExpanded': '展开显示',
+     'settings.sidebarIcons': '仅显示图标',
++    'settings.uiScale': '界面比例',
++    'settings.uiScaleDescription': '调整整体界面与文字显示大小。适合电视界面偏大或偏小时调节，不影响视频画质。',
++    'settings.uiScale60': '60%',
++    'settings.uiScale70': '70%',
++    'settings.uiScale75': '75%',
++    'settings.uiScale80': '80%',
++    'settings.uiScale85': '85%',
++    'settings.uiScale90': '90%',
++    'settings.uiScale100': '100% 默认',
++    'settings.uiScale115': '115%',
++    'settings.uiScaleCurrent': '当前比例：{scale}%',
++    'settings.uiScaleCurrentDefault': '当前比例：100%（默认）',
+     'settings.autoCinema': '播放时隐藏侧边栏',
+     'settings.autoCinemaDescription': '从卡片进入单剧播放后隐藏左侧菜单。播放控件和自动清屏沿用现有逻辑，推荐页不受影响。',
+diff --git a/core/cmd/hongguotv/ui/locales/zh-TW.js b/core/cmd/hongguotv/ui/locales/zh-TW.js
+index 18c85d7..f8f60b5 100644
+--- a/core/cmd/hongguotv/ui/locales/zh-TW.js
++++ b/core/cmd/hongguotv/ui/locales/zh-TW.js
+@@ -527,4 +527,16 @@
+   "settings.sidebarExpanded": "展開顯示",
+   "settings.sidebarIcons": "僅顯示圖標",
++  "settings.uiScale": "介面比例",
++  "settings.uiScaleDescription": "調整整體介面與文字顯示大小。適合電視介面偏大或偏小時調節，不影響影片畫質。",
++  "settings.uiScale60": "60%",
++  "settings.uiScale70": "70%",
++  "settings.uiScale75": "75%",
++  "settings.uiScale80": "80%",
++  "settings.uiScale85": "85%",
++  "settings.uiScale90": "90%",
++  "settings.uiScale100": "100% 預設",
++  "settings.uiScale115": "115%",
++  "settings.uiScaleCurrent": "目前比例：{scale}%",
++  "settings.uiScaleCurrentDefault": "目前比例：100%（預設）",
+   "settings.autoCinema": "播放時隱藏側邊欄",
+   "settings.autoCinemaDescription": "從卡片進入單部短劇播放後隱藏左側選單。播放控制與自動清屏沿用現有邏輯，推薦頁不受影響。",
+diff --git a/core/cmd/hongguotv/ui/native-player.js b/core/cmd/hongguotv/ui/native-player.js
+index 6a8b9af..27557cd 100644
+--- a/core/cmd/hongguotv/ui/native-player.js
++++ b/core/cmd/hongguotv/ui/native-player.js
+@@ -340,4 +340,5 @@
+     state.source = source || state.source;
+     state.currentTime = position;
++    state.bufferedAhead = null;
+     state.duration = Number(domVideo.duration) > 0 ? Number(domVideo.duration) : NaN;
+     state.paused = paused;
+@@ -562,4 +563,16 @@
+     } },
+     currentTime: { get: function () { return isNative() ? state.currentTime : domVideo.currentTime; }, set: function (value) { if (!isNative()) { domVideo.currentTime = value; return; } var next = Number(value); if (!isFinite(next)) return; state.seeking = true; state.seekPending = true; state.currentTime = Math.max(0, next); dispatch('seeking'); if (bridge.seekTo) try { bridge.seekTo(state.currentTime); } catch (ignored) {} } },
++    // Read only the contiguous range at the playhead. Later ranges may be
++    // separated by gaps after a seek. null means no usable measurement.
++    bufferedAhead: { get: function () {
++      if (isNative()) return state.seeking || !isFinite(state.duration) ? null : state.bufferedAhead;
++      try {
++        var ranges = domVideo.buffered, time = domVideo.currentTime;
++        for (var i = 0; i < ranges.length; i++) {
++          if (ranges.start(i) <= time && time <= ranges.end(i)) return ranges.end(i) - time;
++        }
++        return ranges.length ? 0 : null;
++      } catch (ignoredBuffer) { return null; }
++    } },
+     duration: { get: function () { return isNative() ? state.duration : domVideo.duration; } },
+     paused: { get: function () { return isNative() ? state.paused : domVideo.paused; } },
+@@ -652,9 +665,10 @@
+       }
+     },
+-    progress: function (id, position, duration) {
++    progress: function (id, position, duration, bufferedMs) {
+       if (!isNative() || id !== loadId) return;
+       // PlayerBridge reports both values in milliseconds. Keep the adapter's
+       // HTMLMediaElement-compatible state in seconds; leaving position in ms
+       // makes the timeline clamp to 100% almost immediately on native playback.
++      state.bufferedAhead = typeof bufferedMs === 'number' && isFinite(bufferedMs) && bufferedMs >= 0 ? bufferedMs / 1000 : null;
+       var positionMs = Number(position);
+       var durationMs = Number(duration);
+diff --git a/core/cmd/hongguotv/ui/ui-scale.js b/core/cmd/hongguotv/ui/ui-scale.js
+new file mode 100644
+index 0000000..88e1e6b
+--- /dev/null
++++ b/core/cmd/hongguotv/ui/ui-scale.js
+@@ -0,0 +1,225 @@
++(function (root) {
++  'use strict';
++
++  var KEY = 'hongguo-tv-ui-scale';
++  var DEFAULT_SCALE = '100';
++  var SCALES = ['60', '70', '75', '80', '85', '90', '100', '115'];
++  var RESTORE_FOCUS_KEY = 'hongguo-tv-ui-scale-restore-focus';
++  var RELOAD_GUARD_KEY = 'hongguo-tv-ui-scale-reloaded';
++
++  function valid(value) {
++    return typeof value === 'string' && SCALES.indexOf(value) >= 0;
++  }
++
++  function normalize(value) {
++    var text = value == null ? '' : String(value).trim();
++    return valid(text) ? text : DEFAULT_SCALE;
++  }
++
++  function isSupported(bridge) {
++    return !!(bridge && typeof bridge.readUiScale === 'function' && typeof bridge.writeUiScale === 'function');
++  }
++
++  function readDisplayWidthDp(bridge) {
++    if (!bridge || typeof bridge.readDisplayWidthDp !== 'function') return 0;
++    try {
++      var width = Number(bridge.readDisplayWidthDp());
++      return isFinite(width) && width > 0 ? Math.round(width) : 0;
++    } catch (ignoredWidth) {
++      return 0;
++    }
++  }
++
++  function viewportContent(scale, displayWidthDp) {
++    var normalized = normalize(scale);
++    if (normalized === DEFAULT_SCALE) return 'width=device-width, initial-scale=1';
++    var factor = Number(normalized) / 100;
++    var widthDp = Number(displayWidthDp);
++    var widthPart = isFinite(widthDp) && widthDp > 0
++      ? 'width=' + Math.max(320, Math.floor(widthDp / factor))
++      : 'width=device-width';
++    return widthPart + ', initial-scale=' + factor + ', minimum-scale=' + factor +
++      ', maximum-scale=' + factor + ', user-scalable=no';
++  }
++
++  function viewportMatches(scale, displayWidthDp, layoutWidth, visualWidth) {
++    var widthDp = Number(displayWidthDp);
++    var layout = Number(layoutWidth);
++    if (!isFinite(widthDp) || widthDp <= 0 || !isFinite(layout) || layout <= 0) return true;
++    var expected = widthDp / (Number(normalize(scale)) / 100);
++    var tolerance = Math.max(16, expected * 0.05);
++    var visual = Number(visualWidth);
++    var actualVisual = isFinite(visual) && visual > 0 ? visual : layout;
++    return Math.abs(layout - expected) <= tolerance && Math.abs(actualVisual - expected) <= tolerance;
++  }
++
++  function applyDocument(doc, scale, displayWidthDp) {
++    if (!doc) return viewportContent(scale, displayWidthDp);
++    var normalized = normalize(scale);
++    var content = viewportContent(normalized, displayWidthDp);
++    var meta = doc.querySelector ? doc.querySelector('meta[name="viewport"]') : null;
++    if (!meta && doc.createElement && doc.head) {
++      meta = doc.createElement('meta');
++      meta.setAttribute('name', 'viewport');
++      doc.head.appendChild(meta);
++    }
++    if (meta && typeof meta.setAttribute === 'function') meta.setAttribute('content', content);
++    var html = doc.documentElement;
++    if (html) {
++      if (html.classList && typeof html.classList.toggle === 'function') {
++        html.classList.toggle('ui-scaled', normalized !== DEFAULT_SCALE);
++        html.classList.toggle('ui-scale-enlarged', Number(normalized) > 100);
++      }
++      if (typeof html.setAttribute === 'function') html.setAttribute('data-ui-scale', normalized);
++    }
++    return content;
++  }
++
++  function read(storage) {
++    try {
++      return normalize(storage && typeof storage.getItem === 'function' ? storage.getItem(KEY) : null);
++    } catch (ignoredRead) {
++      return DEFAULT_SCALE;
++    }
++  }
++
++  function write(storage, value) {
++    var normalized = value == null ? '' : String(value).trim();
++    if (!valid(normalized)) return false;
++    try {
++      if (!storage || typeof storage.setItem !== 'function' || typeof storage.getItem !== 'function') return false;
++      storage.setItem(KEY, normalized);
++      return normalize(storage.getItem(KEY)) === normalized && storage.getItem(KEY) === normalized;
++    } catch (ignoredWrite) {
++      return false;
++    }
++  }
++
++  function consumeRestoreFocus(sessionStore) {
++    try {
++      if (!sessionStore || typeof sessionStore.getItem !== 'function') return '';
++      var value = sessionStore.getItem(RESTORE_FOCUS_KEY) || '';
++      if (value && typeof sessionStore.removeItem === 'function') sessionStore.removeItem(RESTORE_FOCUS_KEY);
++      return /^ui-scale-\d+$/.test(value) ? value : '';
++    } catch (ignoredRestore) {
++      return '';
++    }
++  }
++
++  function create(options) {
++    options = options || {};
++    var bridge = options.bridge;
++    var supported = isSupported(bridge) || !!options.forceSupported;
++    var storage = options.storage;
++    if (isSupported(bridge)) {
++      storage = {
++        getItem: function () { return bridge.readUiScale(); },
++        setItem: function (key, value) { bridge.writeUiScale(value); }
++      };
++    }
++    var doc = options.document || (typeof document !== 'undefined' ? document : null);
++    var win = options.window || (typeof window !== 'undefined' ? window : null);
++    var sessionStore = options.sessionStorage || (win && win.sessionStorage) || null;
++    var current = supported ? read(storage) : DEFAULT_SCALE;
++    var verifyTimer = null;
++
++    function currentDisplayWidthDp() {
++      if (typeof options.displayWidthDp === 'function') return Number(options.displayWidthDp()) || 0;
++      if (typeof options.displayWidthDp === 'number') return options.displayWidthDp;
++      return readDisplayWidthDp(bridge);
++    }
++
++    function cancelPendingVerify() {
++      if (verifyTimer !== null) {
++        if (typeof options.clearTimeout === 'function') options.clearTimeout(verifyTimer);
++        else clearTimeout(verifyTimer);
++        verifyTimer = null;
++      }
++    }
++
++    function applyCurrent() {
++      if (!supported) return;
++      applyDocument(doc, current, currentDisplayWidthDp());
++    }
++
++    function render() {
++      if (typeof options.render === 'function') options.render({ scale: current, supported: supported });
++    }
++
++    function scheduleVerify(targetScale) {
++      cancelPendingVerify();
++      if (!supported || !win) return;
++      var run = function () {
++        verifyTimer = null;
++        if (current !== targetScale) return;
++        var widthDp = currentDisplayWidthDp();
++        var layoutW = Number(win.innerWidth || (doc && doc.documentElement && doc.documentElement.clientWidth) || 0);
++        var visualW = win.visualViewport ? Number(win.visualViewport.width || 0) : 0;
++        if (viewportMatches(targetScale, widthDp, layoutW, visualW)) {
++          try { if (sessionStore && sessionStore.removeItem) sessionStore.removeItem(RELOAD_GUARD_KEY); } catch (ignoredClear) {}
++          if (typeof options.onApplied === 'function') options.onApplied(targetScale);
++          return;
++        }
++        var reloadedFor = '';
++        try { reloadedFor = sessionStore && sessionStore.getItem ? sessionStore.getItem(RELOAD_GUARD_KEY) || '' : ''; } catch (ignoredGuard) {}
++        if (reloadedFor === targetScale) return;
++        try {
++          if (sessionStore && sessionStore.setItem) {
++            sessionStore.setItem(RELOAD_GUARD_KEY, targetScale);
++            sessionStore.setItem(RESTORE_FOCUS_KEY, 'ui-scale-' + targetScale);
++          }
++        } catch (ignoredSession) {}
++        if (typeof options.reload === 'function') options.reload();
++        else if (win.location && typeof win.location.reload === 'function') win.location.reload();
++      };
++      if (typeof options.setTimeout === 'function') verifyTimer = options.setTimeout(run, 150);
++      else verifyTimer = setTimeout(run, 150);
++    }
++
++    applyCurrent();
++    render();
++
++    return {
++      supported: function () { return supported; },
++      scale: function () { return current; },
++      choose: function (value) {
++        if (!supported) return false;
++        var normalized = value == null ? '' : String(value).trim();
++        if (!valid(normalized) || !write(storage, normalized)) return false;
++        current = normalized;
++        applyCurrent();
++        render();
++        if (typeof options.onApplied === 'function') options.onApplied(current);
++        scheduleVerify(current);
++        return true;
++      }
++    };
++  }
++
++  // Apply the persisted Android UI scale synchronously in <head> before
++  // stylesheets paint, so cold launches and reloads start at the chosen scale.
++  if (typeof window !== 'undefined' && typeof document !== 'undefined' && isSupported(window.HongguoTVPreferences)) {
++    try {
++      var initialScale = normalize(window.HongguoTVPreferences.readUiScale());
++      applyDocument(document, initialScale, readDisplayWidthDp(window.HongguoTVPreferences));
++    } catch (ignoredEarlyApply) {}
++  }
++
++  var api = {
++    create: create,
++    read: read,
++    write: write,
++    valid: valid,
++    normalize: normalize,
++    isSupported: isSupported,
++    viewportContent: viewportContent,
++    viewportMatches: viewportMatches,
++    applyDocument: applyDocument,
++    consumeRestoreFocus: consumeRestoreFocus,
++    scales: SCALES.slice(),
++    defaultScale: DEFAULT_SCALE,
++    key: KEY
++  };
++  if (typeof module !== 'undefined' && module.exports) module.exports = api;
++  else root.HongguoUiScale = api;
++}(this));
+diff --git a/scripts/verify_apks.py b/scripts/verify_apks.py
+index 6f8944b..d2c0134 100644
+--- a/scripts/verify_apks.py
++++ b/scripts/verify_apks.py
+@@ -33,5 +33,6 @@ def verify(apk, variant, version, code, debug=False):
+     assert "sdkVersion:'23'" in badging
+     assert debug == ('application-debuggable' in badging)
+-    assert "application-label:'红果短剧'" in badging
++    label = "红果短剧 MPV" if variant == "mpv" and not debug else "红果短剧"
++    assert f"application-label:'{label}'" in badging
+     signature = subprocess.check_output([str(tools / 'apksigner'), 'verify', '--verbose', '--print-certs', str(apk)], text=True)
+     signer = re.findall(r'Signer #\d+ certificate SHA-256 digest: ([0-9a-f]+)', signature)
+diff --git a/tests/native-player-units.test.cjs b/tests/native-player-units.test.cjs
+index 032f55b..2dd1134 100644
+--- a/tests/native-player-units.test.cjs
++++ b/tests/native-player-units.test.cjs
+@@ -1080,2 +1080,44 @@ test('optional portrait capture is bound to the active native source and never s
+   assert.equal(received.length,1);
+ });
++
++test('Android prefetch measures only contiguous WebView data and ignores stale native samples', () => {
++  const f = fixture();
++  const video = f.document.getElementById('hero-video');
++  f.domVideo.currentTime = 6;
++  f.domVideo.buffered = { length: 2, start: i => [0,20][i], end: i => [8,42][i] };
++  assert.equal(video.bufferedAhead, 2);
++  f.domVideo.currentTime = 10;
++  assert.equal(video.bufferedAhead, 0);
++  for (const engine of ['mpv','webview_media3']) {
++    const player = fixture(engine), id = activateNative(player);
++    const proxy = player.document.getElementById('hero-video');
++    const report = player.context.window.HongguoNativePlayback.progress;
++    report(id, 11000, 60000, 2400);
++    assert.equal(proxy.bufferedAhead, 2.4);
++    report('old', 2000, 60000, 8000);
++    assert.equal(proxy.bufferedAhead, 2.4);
++    proxy.currentTime = 30;
++    assert.equal(proxy.bufferedAhead, null);
++    report(id, 30000, 60000, -1);
++    assert.equal(proxy.bufferedAhead, null);
++  }
++});
++
++test('Android reserves bandwidth at playback speed, recovers, and allows a buffered ending', () => {
++  const calls = [];
++  const c = vm.createContext({
++    androidShell:true, activePlayback:{started:true,stableSince:1,item:{series_id:'1'},generation:1,presentation:{}},
++    episodePrefetch:{maybe(){calls.push('start')},cancelPending(mode){calls.push('stop '+mode)}},
++    effectiveEpisodePrefetchMode:()=> 'full', playbackEngineName:()=> 'mpv',
++    HongguoEpisodePrefetch:{prefetchThreshold:()=>12}, playbackPreferences:{},
++    accountEpoch:1,feedGeneration:1,isPlaybackPage:()=>true,applicationInBackground:false,applicationHidden:()=>false,qualityPrevious:null
++  });
++  vm.runInContext(appSource.slice(appSource.indexOf('  function maybePrefetchNextEpisode('),appSource.indexOf('  function holdPlaybackAudio(')),c);
++  const tick = (bufferedAhead, currentTime=20) => c.maybePrefetchNextEpisode({bufferedAhead, currentTime, duration:60, playbackRate:2});
++  tick(2); tick(2); tick(8);
++  assert.deepEqual(calls,['stop full']);
++  tick(13); tick(1,59); tick(null);
++  assert.deepEqual(calls,['stop full','start','start','start']);
++  c.activePlayback.presentation.waiting=true; tick(20);
++  assert.equal(calls.length,4);
++});
+diff --git a/tests/ui-scale.test.cjs b/tests/ui-scale.test.cjs
+new file mode 100644
+index 0000000..1f33a8c
+--- /dev/null
++++ b/tests/ui-scale.test.cjs
+@@ -0,0 +1,212 @@
++const { test } = require('node:test');
++const assert = require('node:assert/strict');
++const fs = require('node:fs');
++const vm = require('node:vm');
++const uiScale = require('../core/cmd/hongguotv/ui/ui-scale.js');
++
++function makeStorage(initial) {
++  const values = Object.assign({}, initial);
++  return {
++    getItem(name) { return Object.prototype.hasOwnProperty.call(values, name) ? values[name] : null; },
++    setItem(name, value) { values[name] = String(value); },
++    removeItem(name) { delete values[name]; },
++    values
++  };
++}
++
++function makeDocument() {
++  const classes = new Set();
++  const attrs = {};
++  const metaAttrs = { name: 'viewport', content: 'width=device-width, initial-scale=1' };
++  const meta = {
++    setAttribute(k, v) { metaAttrs[k] = String(v); },
++    getAttribute(k) { return metaAttrs[k] || null; },
++    attrs: metaAttrs
++  };
++  return {
++    meta,
++    classes,
++    attrs,
++    documentElement: {
++      clientWidth: 960,
++      classList: {
++        toggle(name, enabled) { enabled ? classes.add(name) : classes.delete(name); },
++        contains(name) { return classes.has(name); }
++      },
++      setAttribute(k, v) { attrs[k] = String(v); }
++    },
++    querySelector(selector) { return selector === 'meta[name="viewport"]' ? meta : null; }
++  };
++}
++
++test('ui scale defaults to 100 and rejects unsupported values', () => {
++  assert.equal(uiScale.read(makeStorage()), '100');
++  assert.equal(uiScale.read(makeStorage({ [uiScale.key]: '50' })), '100');
++  assert.equal(uiScale.read(makeStorage({ [uiScale.key]: '125' })), '100');
++  assert.equal(uiScale.valid('75'), true);
++  assert.equal(uiScale.valid('60'), true);
++  assert.equal(uiScale.valid('115'), true);
++  assert.equal(uiScale.valid('55'), false);
++  assert.equal(uiScale.valid(75), false);
++});
++
++test('viewportContent computes exact DIP-scaled viewport directives for Xiaomi TV densities', () => {
++  assert.equal(uiScale.viewportContent('100', 960), 'width=device-width, initial-scale=1');
++  assert.equal(
++    uiScale.viewportContent('75', 960),
++    'width=1280, initial-scale=0.75, minimum-scale=0.75, maximum-scale=0.75, user-scalable=no'
++  );
++  assert.equal(
++    uiScale.viewportContent('80', 960),
++    'width=1200, initial-scale=0.8, minimum-scale=0.8, maximum-scale=0.8, user-scalable=no'
++  );
++  assert.equal(
++    uiScale.viewportContent('60', 960),
++    'width=1600, initial-scale=0.6, minimum-scale=0.6, maximum-scale=0.6, user-scalable=no'
++  );
++  assert.equal(
++    uiScale.viewportContent('115', 960),
++    'width=834, initial-scale=1.15, minimum-scale=1.15, maximum-scale=1.15, user-scalable=no'
++  );
++  assert.equal(
++    uiScale.viewportContent('75', 0),
++    'width=device-width, initial-scale=0.75, minimum-scale=0.75, maximum-scale=0.75, user-scalable=no'
++  );
++});
++
++test('Android bridge persists UI scale across changing origins and applies viewport live', () => {
++  let saved = '100';
++  const bridge = {
++    readUiScale: () => saved,
++    writeUiScale: value => { saved = value; },
++    readDisplayWidthDp: () => 960
++  };
++  const doc = makeDocument();
++  const win = { innerWidth: 1280, visualViewport: { width: 1280 } };
++  const session = makeStorage();
++  const renders = [];
++  let applied = 0;
++  let reloads = 0;
++  let pendingCheck = null;
++
++  const controller = uiScale.create({
++    bridge,
++    document: doc,
++    window: win,
++    sessionStorage: session,
++    render: state => renders.push(state),
++    onApplied: () => { applied += 1; },
++    reload: () => { reloads += 1; },
++    setTimeout: fn => { pendingCheck = fn; return 1; },
++    clearTimeout: () => { pendingCheck = null; }
++  });
++
++  assert.equal(controller.supported(), true);
++  assert.equal(controller.scale(), '100');
++  assert.equal(doc.classes.has('ui-scaled'), false);
++
++  assert.equal(controller.choose('75'), true);
++  assert.equal(saved, '75');
++  assert.equal(controller.scale(), '75');
++  assert.equal(doc.meta.attrs.content, 'width=1280, initial-scale=0.75, minimum-scale=0.75, maximum-scale=0.75, user-scalable=no');
++  assert.equal(doc.classes.has('ui-scaled'), true);
++  assert.equal(doc.classes.has('ui-scale-enlarged'), false);
++  assert.equal(doc.attrs['data-ui-scale'], '75');
++  assert.equal(applied, 1);
++
++  assert.ok(pendingCheck);
++  pendingCheck();
++  assert.equal(reloads, 0, 'in-place WebView rescale must not reload');
++  assert.equal(applied, 2, 'bounds re-synced after layout settles');
++
++  // Restoring in a new controller with a fresh origin still reads Android bridge.
++  const restored = uiScale.create({ bridge, document: makeDocument(), window: win, sessionStorage: session });
++  assert.equal(restored.scale(), '75');
++  assert.equal(restored.supported(), true);
++});
++
++test('older WebView that ignores dynamic viewport update triggers a single fallback reload with focus restore', () => {
++  let saved = '100';
++  const bridge = {
++    readUiScale: () => saved,
++    writeUiScale: value => { saved = value; },
++    readDisplayWidthDp: () => 960
++  };
++  const doc = makeDocument();
++  // Layout/visual viewport stayed stuck at 960 despite selecting 75% (expected 1280).
++  const win = { innerWidth: 960, visualViewport: { width: 960 } };
++  const session = makeStorage();
++  let reloads = 0;
++  let pendingCheck = null;
++
++  const controller = uiScale.create({
++    bridge,
++    document: doc,
++    window: win,
++    sessionStorage: session,
++    reload: () => { reloads += 1; },
++    setTimeout: fn => { pendingCheck = fn; return 1; },
++    clearTimeout: () => { pendingCheck = null; }
++  });
++
++  assert.equal(controller.choose('75'), true);
++  pendingCheck();
++  assert.equal(reloads, 1);
++  assert.equal(uiScale.consumeRestoreFocus(session), 'ui-scale-75');
++  assert.equal(uiScale.consumeRestoreFocus(session), '');
++
++  // Guard prevents repeated reload loops for the same target scale.
++  assert.equal(controller.choose('75'), true);
++  pendingCheck();
++  assert.equal(reloads, 1);
++});
++
++test('non-Android platforms keep UI scale unsupported and hidden', () => {
++  const doc = makeDocument();
++  const renders = [];
++  const controller = uiScale.create({
++    storage: makeStorage(),
++    document: doc,
++    render: state => renders.push(state)
++  });
++  assert.equal(controller.supported(), false);
++  assert.equal(controller.choose('75'), false);
++  assert.equal(controller.scale(), '100');
++  assert.deepEqual(renders, [{ scale: '100', supported: false }]);
++});
++
++test('early head load applies persisted Android UI scale synchronously before stylesheets paint', () => {
++  const doc = makeDocument();
++  const source = fs.readFileSync(require.resolve('../core/cmd/hongguotv/ui/ui-scale.js'), 'utf8');
++  const context = vm.createContext({
++    document: doc,
++    window: {
++      HongguoTVPreferences: {
++        readUiScale: () => '70',
++        writeUiScale: () => {},
++        readDisplayWidthDp: () => 960
++      }
++    }
++  });
++  vm.runInContext(source, context);
++  assert.equal(doc.meta.attrs.content, 'width=1371, initial-scale=0.7, minimum-scale=0.7, maximum-scale=0.7, user-scalable=no');
++  assert.equal(doc.classes.has('ui-scaled'), true);
++  assert.equal(doc.attrs['data-ui-scale'], '70');
++});
++
++test('settings card, script order, and all three locales cover UI scale', () => {
++  const html = fs.readFileSync(require.resolve('../core/cmd/hongguotv/ui/index.html'), 'utf8');
++  assert.ok(html.indexOf('<script src="/ui-scale.js"></script>') > html.indexOf('<script src="/compat.js"></script>'));
++  assert.ok(html.indexOf('<script src="/ui-scale.js"></script>') < html.indexOf('<link rel="stylesheet" href="/app.css">'));
++  assert.match(html, /id="ui-scale-settings" data-settings-group="interface"/);
++  for (const scale of uiScale.scales) {
++    assert.ok(html.includes('data-scale="' + scale + '"'), 'button for scale ' + scale);
++    assert.ok(html.includes('data-focus="ui-scale-' + scale + '"'), 'focus id for scale ' + scale);
++  }
++  for (const locale of ['zh-CN', 'zh-TW', 'ja-JP']) {
++    const strings = fs.readFileSync(require.resolve('../core/cmd/hongguotv/ui/locales/' + locale + '.js'), 'utf8');
++    for (const key of ['uiScale', 'uiScaleDescription', 'uiScale60', 'uiScale70', 'uiScale75', 'uiScale80', 'uiScale85', 'uiScale90', 'uiScale100', 'uiScale115', 'uiScaleCurrent', 'uiScaleCurrentDefault']) {
++      assert.ok(strings.includes('settings.' + key), locale + ' missing settings.' + key);
++    }
++  }
++});
