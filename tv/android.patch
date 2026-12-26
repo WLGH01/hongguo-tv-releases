@@ -268,6 +268,771 @@ index 64602e2..8f2a080 100644
 +        String url = "https://github.com/WLGH01/hongguo-tv-releases/releases/download/v0.2.7/hongguo-tv-0.2.7.apk";
          UpdatePolicy.validate("app", 9, "0.2.7", 23, 100, sha, url, "app", 9, "0.2.7");
      }
+diff --git a/core/cmd/hongguotv/account.go b/core/cmd/hongguotv/account.go
+index ce17606..8b9639f 100644
+--- a/core/cmd/hongguotv/account.go
++++ b/core/cmd/hongguotv/account.go
+@@ -83,6 +83,11 @@ type accountManager struct {
+ 	syncError        string
+ 	lastSync         int64
++	historyRevision  uint64
+ 	notificationMu   sync.Mutex
+ 	wake             chan struct{}
++	progressWake     chan struct{}
++	progressUrgent   chan struct{}
++	partialSync      bool
++	progressError    bool
+ 	cancelSync       context.CancelFunc
+ 	profileWake      chan struct{}
+@@ -114,4 +119,6 @@ func atomicPrivateJSON(path string, value any) error {
+ func newAccountManager(dir string, guest *libraryStore, details *hongguoClient) (*accountManager, error) {
+ 	m := &accountManager{dir: dir, guest: guest, store: guest, details: details, newClient: newPassportClient, newQRClient: newQRPassportClient, phase: "phone", wake: make(chan struct{}, 1), profileWake: make(chan struct{}, 1)}
++	m.progressWake = make(chan struct{}, 1)
++	m.progressUrgent = make(chan struct{}, 1)
+ 	b, err := os.ReadFile(filepath.Join(dir, "account.json"))
+ 	if err == nil {
+@@ -181,5 +188,16 @@ func (m *accountManager) changeLibrary(c LibraryChange) (LibraryData, error) {
+ 	d, err := m.store.apply(c)
+ 	if err == nil && owner != "" {
+-		m.signalSync()
++		if c.Action == "progress" {
++			ch := m.progressWake
++			if c.FlushProgress || c.Completed {
++				ch = m.progressUrgent
++			}
++			select {
++			case ch <- struct{}{}:
++			default:
++			}
++		} else {
++			m.signalSync()
++		}
+ 	}
+ 	return d, err
+@@ -197,9 +215,9 @@ func (m *accountManager) requestSync() error {
+ 		return errors.New("请先登录")
+ 	}
+-	// Manual clicks join the current queued/running round. Playback mutations
+-	// still use signalSync so a save made during a pull can trigger another round.
+-	if !m.syncing && !m.syncQueued {
++	// A manual request can join a full round, never a progress-only pull.
++	if (!m.syncing || m.partialSync) && !m.syncQueued {
+ 		m.syncQueued = true
+ 		m.syncError = ""
++		m.progressError = false
+ 		m.signalSync()
+ 	}
+@@ -226,5 +244,5 @@ func (m *accountManager) statusLocked() accountStatus {
+ 	}
+ 	if m.guest != nil && m.store != nil {
+-		s.GuestHistory = historyImportStatus(m.guest.snapshot(), m.store.snapshot())
++		s.GuestHistory = historyImportStatus(m.guest.cloudView(), m.store.cloudView())
+ 	}
+ 	if m.disk.Profile != nil {
+@@ -593,4 +611,5 @@ func (m *accountManager) finishAccountSession(ctx context.Context, g uint64, ses
+ 	}
+ 	m.syncError = ""
++	m.progressError = false
+ 	m.lastSync = storeCloudLastSync(store)
+ 	m.signalSync()
+@@ -628,6 +647,8 @@ func (m *accountManager) logout() error {
+ 	m.lastError = ""
+ 	m.syncing = false
++	m.partialSync = false
+ 	m.syncQueued = false
+ 	m.syncError = ""
++	m.progressError = false
+ 	m.lastSync = 0
+ 	return nil
+diff --git a/core/cmd/hongguotv/cloud.go b/core/cmd/hongguotv/cloud.go
+index af406e5..08a1b32 100644
+--- a/core/cmd/hongguotv/cloud.go
++++ b/core/cmd/hongguotv/cloud.go
+@@ -9,4 +9,5 @@ import (
+ 	"net/http"
+ 	"net/url"
++	"reflect"
+ 	"sort"
+ 	"strconv"
+@@ -37,4 +38,5 @@ type cloudLibraryState struct {
+ }
+ type syncStatus struct {
++	HistoryRevision      uint64 `json:"history_revision,omitempty"`
+ 	State                string `json:"state"`
+ 	Pending              int    `json:"pending"`
+@@ -62,4 +64,5 @@ type cloudLibrarySnapshot struct {
+ 	// incomplete response.
+ 	CompletenessKnown bool
++	pendingOnly       bool
+ }
+
+@@ -245,5 +248,5 @@ func trimCloudHidden(cloud *cloudLibraryState) {
+ }
+ func storeCloudLastSync(s *libraryStore) int64 {
+-	d := s.snapshot()
++	d := s.cloudView()
+ 	if d.Cloud != nil {
+ 		return d.Cloud.LastSync
+@@ -252,6 +255,6 @@ func storeCloudLastSync(s *libraryStore) int64 {
+ }
+ func (m *accountManager) syncStatusLocked() syncStatus {
+-	s := syncStatus{State: "idle", LastSync: m.lastSync, Error: m.syncError}
+-	d := m.store.snapshot()
++	s := syncStatus{State: "idle", LastSync: m.lastSync, Error: m.syncError, HistoryRevision: m.historyRevision}
++	d := m.store.cloudView()
+ 	if d.Cloud != nil {
+ 		s.Pending = len(d.Cloud.Pending)
+@@ -274,8 +277,18 @@ func (m *accountManager) syncStatusLocked() syncStatus {
+ }
+
++type syncScope int
++
++const (
++	syncPendingProgress syncScope = iota
++	syncWatchHistory
++	syncFull
++)
++
+ func (m *accountManager) run(ctx context.Context) {
+ 	go m.runProfileRefresh(ctx)
+-	ticker := time.NewTicker(90 * time.Second)
+-	defer ticker.Stop()
++	full := time.NewTicker(5 * time.Minute)
++	history := time.NewTicker(90 * time.Second)
++	defer full.Stop()
++	defer history.Stop()
+ 	if m.status().LoggedIn {
+ 		m.signalSync()
+@@ -283,22 +296,41 @@ func (m *accountManager) run(ctx context.Context) {
+ 	}
+ 	for {
++		scope := syncPendingProgress
++		urgent := false
+ 		select {
+ 		case <-ctx.Done():
+ 			return
+-		case <-ticker.C:
++		case <-full.C:
++			scope = syncFull
++		case <-history.C:
++			scope = syncWatchHistory
+ 		case <-m.wake:
+-		}
+-		// Coalesce playback saves without delaying the TV UI.
+-		timer := time.NewTimer(2 * time.Second)
+-		select {
+-		case <-ctx.Done():
++			scope = syncFull
++		case <-m.progressUrgent:
++			urgent = true
++		case <-m.progressWake:
++		}
++		// Preserve the startup window for account profile refresh and
++		// coalesce ordinary saves. Forced progress saves bypass this delay.
++		if !urgent {
++			timer := time.NewTimer(2 * time.Second)
++			select {
++			case <-ctx.Done():
++				timer.Stop()
++				return
++			case <-m.progressUrgent:
++			case <-timer.C:
++			}
+ 			timer.Stop()
+-			return
+-		case <-timer.C:
+ 		}
+-		m.synchronize(ctx)
++		m.syncRound(ctx, scope)
+ 	}
+ }
++
+ func (m *accountManager) synchronize(parent context.Context) {
++	m.syncRound(parent, syncFull)
++}
++
++func (m *accountManager) syncRound(parent context.Context, scope syncScope) {
+ 	m.mu.Lock()
+ 	if m.disk.Profile == nil || m.syncing {
+@@ -310,4 +342,13 @@ func (m *accountManager) synchronize(parent context.Context) {
+ 	select {
+ 	case <-m.wake:
++		scope = syncFull
++	default:
++	}
++	select {
++	case <-m.progressWake:
++	default:
++	}
++	select {
++	case <-m.progressUrgent:
+ 	default:
+ 	}
+@@ -316,7 +357,15 @@ func (m *accountManager) synchronize(parent context.Context) {
+ 	client := m.newClient(m.disk.Session)
+ 	client.uid = uid
++	local := store.cloudView()
++	if scope == syncPendingProgress && (local.Cloud == nil || len(local.Cloud.Pending) == 0) {
++		m.mu.Unlock()
++		return
++	}
+ 	m.syncing = true
++	m.partialSync = scope != syncFull
+ 	m.syncQueued = false
+-	m.syncError = ""
++	if scope == syncFull {
++		m.syncError = ""
++	}
+ 	ctx, cancel := context.WithTimeout(parent, 3*time.Minute)
+ 	m.cancelSync = cancel
+@@ -326,5 +375,5 @@ func (m *accountManager) synchronize(parent context.Context) {
+ 	// newer watch position. Merge reconciles only matching progress mutations.
+ 	var err error
+-	if !validID(uid) || uid == "0" || store.snapshot().OwnerID != uid {
++	if !validID(uid) || uid == "0" || local.OwnerID != uid {
+ 		err = errors.New("账号记录身份不匹配，请重新登录")
+ 	} else if !hasAccountCredentials(client.session) {
+@@ -333,5 +382,5 @@ func (m *accountManager) synchronize(parent context.Context) {
+ 	var remote cloudLibrarySnapshot
+ 	if err == nil {
+-		remote, err = client.pullLibrary(ctx, uid, store.snapshot(), m.details)
++		remote, err = client.pullSnapshot(ctx, uid, local, m.details, scope)
+ 	}
+ 	if err == nil {
+@@ -341,11 +390,23 @@ func (m *accountManager) synchronize(parent context.Context) {
+ 			return
+ 		}
++		before := store.cloudView().Cloud
+ 		err = store.mergeCloudSnapshot(remote, 0)
++		// Notify the UI of a persisted history change even if the next
++		// upload fails. A partial round is not a completed full sync.
++		if err == nil && scope != syncFull && store.cloudView().Cloud != before {
++			m.historyRevision++
++		}
+ 		m.mu.Unlock()
+ 	}
+ 	if err == nil {
+-		err = m.flushCloud(ctx, g, store, client)
++		// Writes made during the pull have their own wake and must first
++		// check their own cloud state, especially after switching shows.
++		var through uint64
++		if local.Cloud != nil {
++			through = local.Cloud.Sequence
++		}
++		err = m.flushChecked(ctx, g, store, client, scope, through)
+ 	}
+-	if err == nil {
++	if err == nil && scope == syncFull {
+ 		likes, likesErr := client.pullLikes(ctx)
+ 		m.mu.Lock()
+@@ -368,24 +429,43 @@ func (m *accountManager) synchronize(parent context.Context) {
+ 	}
+ 	m.syncing = false
++	m.partialSync = false
+ 	m.cancelSync = nil
+ 	if err == nil {
+ 		disk := m.disk
+ 		disk.Session = client.session
+-		err = m.saveDisk(disk)
++		if scope == syncFull || !reflect.DeepEqual(m.disk.Session, client.session) {
++			err = m.saveDisk(disk)
++		}
+ 		if err == nil {
+ 			m.disk = disk
+-			err = store.markCloudSynced(time.Now().UnixMilli())
+-			if err == nil {
+-				m.lastSync = storeCloudLastSync(store)
++			if scope == syncFull {
++				err = store.markCloudSynced(time.Now().UnixMilli())
++				if err == nil {
++					m.lastSync = storeCloudLastSync(store)
++				}
+ 			}
+ 		}
+ 	}
++	// A successful partial refresh cannot clear a failed full sync.
+ 	if err != nil {
+-		m.syncError = err.Error()
+-	} else {
++		if m.syncError == "" || scope == syncFull {
++			m.syncError = err.Error()
++			m.progressError = scope != syncFull
++		}
++	} else if scope == syncFull || m.progressError {
+ 		m.syncError = ""
++		m.progressError = false
+ 	}
+ }
+
++// Cloud readers only inspect published state. All writers clone before
++// mutation and atomically replace it, so network calls need no lock or
++// JSON round-trip of the entire collection.
++func (s *libraryStore) cloudView() LibraryData {
++	s.mu.Lock()
++	defer s.mu.Unlock()
++	return s.data
++}
++
+ func (s *libraryStore) markCloudSynced(stamp int64) error {
+ 	s.mu.Lock()
+@@ -399,4 +479,8 @@ func (s *libraryStore) markCloudSynced(stamp int64) error {
+ }
+ func (m *accountManager) flushCloud(ctx context.Context, g uint64, store *libraryStore, c *passportClient) error {
++	return m.flushChecked(ctx, g, store, c, syncFull, ^uint64(0))
++}
++
++func (m *accountManager) flushChecked(ctx context.Context, g uint64, store *libraryStore, c *passportClient, scope syncScope, through uint64) error {
+ 	retries := 0
+ 	for i := 0; i < 2000; i++ {
+@@ -409,5 +493,5 @@ func (m *accountManager) flushCloud(ctx context.Context, g uint64, store *librar
+ 			return context.Canceled
+ 		}
+-		data := store.snapshot()
++		data := store.cloudView()
+ 		m.mu.Unlock()
+ 		if data.Cloud == nil || len(data.Cloud.Pending) == 0 {
+@@ -420,4 +504,7 @@ func (m *accountManager) flushCloud(ctx context.Context, g uint64, store *librar
+ 		var op cloudMutation
+ 		for _, candidate := range data.Cloud.Pending {
++			if candidate.Sequence > through || (scope != syncFull && candidate.Kind != "progress") {
++				continue
++			}
+ 			if candidate.Kind == "progress" && candidate.AcceptedAt > 0 {
+ 				last := max(candidate.AcceptedAt, candidate.AttemptedAt)
+@@ -545,9 +632,28 @@ func (c *passportClient) uploadMutation(ctx context.Context, p cloudMutation) er
+
+ func (c *passportClient) pullLibrary(ctx context.Context, uid string, local LibraryData, details *hongguoClient) (cloudLibrarySnapshot, error) {
++	return c.pullSnapshot(ctx, uid, local, details, syncFull)
++}
++
++func (c *passportClient) pullSnapshot(ctx context.Context, uid string, local LibraryData, details *hongguoClient, scope syncScope) (cloudLibrarySnapshot, error) {
++	// Summary progress lacks an authoritative within-episode position. Keep
++	// the history read before upload, but avoid unrelated cards and queries.
++	wanted := map[string]bool{}
++	if scope == syncPendingProgress && local.Cloud != nil {
++		for _, op := range local.Cloud.Pending {
++			if op.Kind == "progress" {
++				wanted[op.SeriesID] = true
++			}
++		}
++	}
+ 	entries := map[string]LibraryEntry{}
+ 	for _, e := range local.Entries {
+-		entries[e.Drama.SeriesID] = e
++		if scope != syncPendingProgress || wanted[e.Drama.SeriesID] {
++			entries[e.Drama.SeriesID] = e
++		}
++	}
++	var localHistory, localFavorites map[string]bool
++	if scope != syncPendingProgress {
++		localHistory, localFavorites = localCloudMembership(local)
+ 	}
+-	localHistory, localFavorites := localCloudMembership(local)
+ 	remote := map[string]LibraryEntry{}
+ 	historyIDs := map[string]bool{}
+@@ -556,6 +662,6 @@ func (c *passportClient) pullLibrary(ctx context.Context, uid string, local Libr
+ 	historyDeletedIDs := map[string]bool{}
+ 	favoriteDeletedIDs := map[string]bool{}
+-	historyComplete := true
+-	favoritesComplete := true
++	historyComplete := scope != syncPendingProgress
++	favoritesComplete := scope == syncFull
+ 	offset := 0
+ 	seenPages := map[[32]byte]bool{}
+@@ -573,5 +679,5 @@ func (c *passportClient) pullLibrary(ctx context.Context, uid string, local Libr
+ 			return cloudLibrarySnapshot{}, errors.New("云端历史响应缺少列表")
+ 		}
+-		if len(rows) > 0 {
++		if len(rows) > 0 && (page > 0 || asBool(d["has_more"])) {
+ 			encoded, _ := json.Marshal(rows)
+ 			fingerprint := sha256.Sum256(encoded)
+@@ -593,4 +699,7 @@ func (c *passportClient) pullLibrary(ctx context.Context, uid string, local Libr
+ 				return cloudLibrarySnapshot{}, errors.New("云端历史条目身份无效")
+ 			}
++			if scope == syncPendingProgress && !wanted[id] {
++				continue
++			}
+ 			if softDeletedRow(r) {
+ 				historyDeletedIDs[id] = true
+@@ -645,54 +754,56 @@ func (c *passportClient) pullLibrary(ctx context.Context, uid string, local Libr
+ 		offset = next
+ 	}
+-	p, err := c.cloudJSON(ctx, "/reading/bookapi/bookshelf/video/list/v", http.MethodGet, urlValues("target_user_id", uid), nil)
+-	if err != nil {
+-		return cloudLibrarySnapshot{}, err
+-	}
+-	rows, ok := passportData(p)["video_shelf_info"].([]any)
+-	if !ok {
+-		return cloudLibrarySnapshot{}, errors.New("云端收藏响应缺少列表")
+-	}
+-	// An empty response is occasionally returned while the account endpoint is
+-	// refreshing.  It is not safe to interpret that transient response as an
+-	// explicit "remove every favorite" command when local favorites exist.
+-	if len(rows) == 0 && len(localFavorites) > 0 {
+-		favoritesComplete = false
+-	}
+ 	missing := []string{}
+-	for i, value := range rows {
+-		r, ok := asMap(value)
++	if scope == syncFull {
++		p, err := c.cloudJSON(ctx, "/reading/bookapi/bookshelf/video/list/v", http.MethodGet, urlValues("target_user_id", uid), nil)
++		if err != nil {
++			return cloudLibrarySnapshot{}, err
++		}
++		rows, ok := passportData(p)["video_shelf_info"].([]any)
+ 		if !ok {
+-			return cloudLibrarySnapshot{}, errors.New("云端收藏条目无效")
++			return cloudLibrarySnapshot{}, errors.New("云端收藏响应缺少列表")
+ 		}
+-		id := cloudRowID(r)
+-		if !validID(id) {
+-			if allZeroID(id) {
++		// An empty response is occasionally returned while the account endpoint is
++		// refreshing.  It is not safe to interpret that transient response as an
++		// explicit "remove every favorite" command when local favorites exist.
++		if len(rows) == 0 && len(localFavorites) > 0 {
++			favoritesComplete = false
++		}
++		for i, value := range rows {
++			r, ok := asMap(value)
++			if !ok {
++				return cloudLibrarySnapshot{}, errors.New("云端收藏条目无效")
++			}
++			id := cloudRowID(r)
++			if !validID(id) {
++				if allZeroID(id) {
++					continue
++				}
++				return cloudLibrarySnapshot{}, errors.New("云端收藏条目身份无效")
++			}
++			if softDeletedRow(r) {
++				favoriteDeletedIDs[id] = true
+ 				continue
+ 			}
+-			return cloudLibrarySnapshot{}, errors.New("云端收藏条目身份无效")
+-		}
+-		if softDeletedRow(r) {
+-			favoriteDeletedIDs[id] = true
+-			continue
+-		}
+-		favoriteIDs[id] = true
+-		e := remote[id]
+-		if e.Drama.SeriesID == "" {
+-			e = entries[id]
+-		} else if e.Drama.Title == "" && entries[id].Drama.Title != "" {
+-			e.Drama = entries[id].Drama
+-		}
+-		if e.Drama.SeriesID == "" || e.Drama.Title == "" || e.Drama.MetadataPending {
+-			e.Drama.SeriesID = id
+-			missing = append(missing, id)
+-		}
+-		e.FavoriteAt = accountEpoch(r["collect_time"])
+-		if e.FavoriteAt > 0 && e.FavoriteAt < 100000000000 {
+-			e.FavoriteAt *= 1000
+-		}
+-		if e.FavoriteAt <= 0 {
+-			e.FavoriteAt = time.Now().UnixMilli() - int64(i)
++			favoriteIDs[id] = true
++			e := remote[id]
++			if e.Drama.SeriesID == "" {
++				e = entries[id]
++			} else if e.Drama.Title == "" && entries[id].Drama.Title != "" {
++				e.Drama = entries[id].Drama
++			}
++			if e.Drama.SeriesID == "" || e.Drama.Title == "" || e.Drama.MetadataPending {
++				e.Drama.SeriesID = id
++				missing = append(missing, id)
++			}
++			e.FavoriteAt = accountEpoch(r["collect_time"])
++			if e.FavoriteAt > 0 && e.FavoriteAt < 100000000000 {
++				e.FavoriteAt *= 1000
++			}
++			if e.FavoriteAt <= 0 {
++				e.FavoriteAt = time.Now().UnixMilli() - int64(i)
++			}
++			remote[id] = e
+ 		}
+-		remote[id] = e
+ 	}
+ 	missingIDs := map[string]bool{}
+@@ -701,5 +812,5 @@ func (c *passportClient) pullLibrary(ctx context.Context, uid string, local Libr
+ 	}
+ 	for id, e := range remote {
+-		if e.Drama.Title == "" && !missingIDs[id] {
++		if scope != syncPendingProgress && e.Drama.Title == "" && !missingIDs[id] {
+ 			missing = append(missing, id)
+ 		}
+@@ -765,5 +876,5 @@ func (c *passportClient) pullLibrary(ctx context.Context, uid string, local Libr
+ 	for start := 0; start < len(ids); start += 200 {
+ 		batch := ids[start:min(start+200, len(ids))]
+-		p, err = c.cloudJSON(ctx, "/reading/bookapi/read_progress/get/v", http.MethodPost, nil, map[string]any{"book_ids": map[string]any{"2": batch}})
++		p, err := c.cloudJSON(ctx, "/reading/bookapi/read_progress/get/v", http.MethodPost, nil, map[string]any{"book_ids": map[string]any{"2": batch}})
+ 		if err != nil {
+ 			return cloudLibrarySnapshot{}, errors.New("云端观看进度读取失败：" + err.Error())
+@@ -834,4 +945,5 @@ func (c *passportClient) pullLibrary(ctx context.Context, uid string, local Libr
+ 		HistoryComplete:    historyComplete,
+ 		FavoritesComplete:  favoritesComplete,
++		pendingOnly:        scope == syncPendingProgress,
+ 		CompletenessKnown:  true,
+ 	}, nil
+@@ -950,23 +1062,16 @@ func (s *libraryStore) mergeCloudSnapshot(snapshot cloudLibrarySnapshot, stamp i
+ 	s.mu.Lock()
+ 	defer s.mu.Unlock()
+-	d := cloneLibrary(s.data)
+-	if d.Cloud == nil {
+-		d.Cloud = &cloudLibraryState{}
++	cloud := s.data.Cloud
++	if cloud == nil {
++		cloud = &cloudLibraryState{}
+ 	}
+-	cleanEntries := d.Entries[:0]
+-	for _, entry := range d.Entries {
+-		if validID(entry.Drama.SeriesID) {
+-			cleanEntries = append(cleanEntries, entry)
+-		}
+-	}
+-	d.Entries = cleanEntries
+ 	byID := map[string]LibraryEntry{}
+ 	for _, r := range snapshot.Entries {
+ 		byID[r.Drama.SeriesID] = r
+ 	}
+-	kept := d.Cloud.Pending[:0]
+-	for _, p := range d.Cloud.Pending {
++	kept := make([]cloudMutation, 0, len(cloud.Pending))
++	for _, p := range cloud.Pending {
+ 		r := byID[p.SeriesID]
+-		if p.Kind == "progress" && snapshot.HistoryIDs[p.SeriesID] && d.Cloud.Hidden["history:"+p.SeriesID] == 0 {
++		if p.Kind == "progress" && snapshot.HistoryIDs[p.SeriesID] && cloud.Hidden["history:"+p.SeriesID] == 0 {
+ 			if p.AcceptedAt == 0 {
+ 				// Existing last-write-wins policy for uploads that have not
+@@ -999,4 +1104,21 @@ func (s *libraryStore) mergeCloudSnapshot(snapshot cloudLibrarySnapshot, stamp i
+ 		kept = append(kept, p)
+ 	}
++	// A filtered round only queried pending series. If no operation was
++	// confirmed or superseded, the local position still wins. Avoid cloning
++	// and fsyncing the whole library on every playback heartbeat.
++	if snapshot.pendingOnly && len(kept) == len(cloud.Pending) {
++		return nil
++	}
++	d := cloneLibrary(s.data)
++	if d.Cloud == nil {
++		d.Cloud = &cloudLibraryState{}
++	}
++	cleanEntries := d.Entries[:0]
++	for _, entry := range d.Entries {
++		if validID(entry.Drama.SeriesID) {
++			cleanEntries = append(cleanEntries, entry)
++		}
++	}
++	d.Entries = cleanEntries
+ 	d.Cloud.Pending = kept
+ 	pending := map[string]bool{}
+diff --git a/core/cmd/hongguotv/cloud_tv_test.go b/core/cmd/hongguotv/cloud_tv_test.go
+new file mode 100644
+index 0000000..87169e0
+--- /dev/null
++++ b/core/cmd/hongguotv/cloud_tv_test.go
+@@ -0,0 +1,168 @@
++package main
++
++import (
++	"context"
++	"fmt"
++	"io"
++	"net/http"
++	"strings"
++	"sync/atomic"
++	"testing"
++	"time"
++)
++
++func saveTVProgress(t *testing.T, m *accountManager, id string, force bool) {
++	t.Helper()
++	uid := m.status().Profile.UID
++	_, err := m.changeLibrary(LibraryChange{OwnerID: &uid, Action: "progress", Drama: Drama{SeriesID: id, Title: "本机"}, Episode: 3, VideoID: fixtureVideo, Position: 12, Duration: 90, FlushProgress: force})
++	if err != nil {
++		t.Fatal(err)
++	}
++}
++
++func TestTVSyncOnlyChecksPendingShowsAndWaitsForReadback(t *testing.T) {
++	var writes, queries atomic.Int32
++	var stamp atomic.Int64
++	m := loggedFixture(t, func(w http.ResponseWriter, r *http.Request) {
++		switch r.URL.Path {
++		case "/reading/bookapi/read_history/list/v":
++			ioJSON(w, fmt.Sprintf(`{"code":0,"data":{"data_list":[{"book_id_str":"%s","vid":"%s","vid_index":3,"current_play_position":12000,"read_timestamp_ms":%d},{"book_id_str":"99999","vid_index":4,"read_timestamp_ms":1770000000000}]}}`, fixtureSeries, fixtureVideo, stamp.Load()))
++		case "/reading/bookapi/read_progress/get/v":
++			queries.Add(1)
++			b, _ := io.ReadAll(r.Body)
++			if strings.Contains(string(b), "99999") || !strings.Contains(string(b), fixtureSeries) {
++				t.Errorf("unrelated summary: %s", b)
++			}
++			ioJSON(w, `{"code":0,"video_data":[]}`)
++		case "/reading/bookapi/read_history/update/v", "/reading/bookapi/read_progress/upload/v":
++			writes.Add(1)
++			ioJSON(w, `{"code":0}`)
++		default:
++			t.Errorf("unexpected background request: %s", r.URL.Path)
++		}
++	})
++	drainAccountWake(m)
++	saveTVProgress(t, m, fixtureSeries, false)
++	if len(m.progressWake) != 1 || len(m.wake) != 0 {
++		t.Fatal("ordinary save triggered a full pull")
++	}
++	local := m.librarySnapshot().Entries[0]
++	stamp.Store(local.LastPlayedAt - 10000)
++	for i := 0; i < 2; i++ {
++		m.syncRound(context.Background(), syncPendingProgress)
++		s := m.status().Sync
++		if s.Error != "" || s.AwaitingConfirmation != 1 || s.LastSync != 0 || len(m.librarySnapshot().Entries) != 1 {
++			t.Fatalf("premature confirmation/full sync: %+v", s)
++		}
++	}
++	stamp.Store(local.LastPlayedAt)
++	m.syncRound(context.Background(), syncPendingProgress)
++	if m.status().Sync.Pending != 0 || writes.Load() != 2 || queries.Load() != 3 {
++		t.Fatalf("lost readback or repeated writes: %+v", m.status().Sync)
++	}
++}
++
++func TestTVSyncNewerRemotePositionWinsEvenOnLaterPage(t *testing.T) {
++	for _, episode := range []int{2, 3} {
++		var failed atomic.Bool
++		failed.Store(true)
++		m := loggedFixture(t, func(w http.ResponseWriter, r *http.Request) {
++			switch r.URL.Path {
++			case "/reading/bookapi/read_history/list/v":
++				if r.URL.Query().Get("offset") == "0" {
++					ioJSON(w, `{"code":0,"data":{"data_list":[{"book_id_str":"99999"}],"has_more":true,"next_offset":500}}`)
++				} else if failed.Load() {
++					ioJSON(w, `{"code":0,"data":{}}`)
++				} else {
++					ioJSON(w, fmt.Sprintf(`{"code":0,"data":{"data_list":[{"book_id_str":"%s","vid":"%s","vid_index":%d,"current_play_position":7000,"read_timestamp_ms":%d}]}}`, fixtureSeries, fixtureVideo, episode, time.Now().UnixMilli()+5000))
++				}
++			case "/reading/bookapi/read_progress/get/v":
++				ioJSON(w, `{"code":0,"video_data":[]}`)
++			default:
++				t.Errorf("stale upload or unrelated request: %s", r.URL.Path)
++			}
++		})
++		drainAccountWake(m)
++		saveTVProgress(t, m, fixtureSeries, true)
++		if len(m.progressUrgent) != 1 || len(m.wake) != 0 {
++			t.Fatal("forced save not prioritized")
++		}
++		m.syncRound(context.Background(), syncPendingProgress)
++		if s := m.status().Sync; s.Error == "" || s.Pending != 1 {
++			t.Fatalf("failed page lost pending write: %+v", s)
++		}
++		failed.Store(false)
++		m.syncRound(context.Background(), syncPendingProgress)
++		got := m.librarySnapshot().Entries[0]
++		if s := m.status().Sync; s.Error != "" || s.Pending != 0 || s.HistoryRevision == 0 || got.Episode != episode || got.Position != 7 {
++			t.Fatalf("newer phone progress lost: %+v %+v", got, s)
++		}
++	}
++}
++
++func TestTVSyncHistoryRefreshKeepsFavoritesAndFindsOtherDevice(t *testing.T) {
++	var shelf atomic.Int32
++	m := loggedFixture(t, func(w http.ResponseWriter, r *http.Request) {
++		switch r.URL.Path {
++		case "/reading/bookapi/read_history/list/v":
++			ioJSON(w, `{"code":0,"data":{"data_list":[{"book_id_str":"12345","book_name":"手机","vid_index":4,"read_timestamp_ms":1770000000000,"current_play_position":9500}]}}`)
++		case "/reading/bookapi/bookshelf/video/list/v":
++			shelf.Add(1)
++			ioJSON(w, `{"code":0,"data":{"video_shelf_info":[{"series_id":"12345"}]}}`)
++		case "/reading/bookapi/read_progress/get/v":
++			ioJSON(w, `{"code":0,"video_data":[]}`)
++		default:
++			t.Errorf("unexpected route: %s", r.URL.Path)
++		}
++	})
++	drainAccountWake(m)
++	m.syncRound(context.Background(), syncWatchHistory)
++	entries := m.librarySnapshot().Entries
++	if len(entries) != 1 || entries[0].Position != 9.5 || shelf.Load() != 0 {
++		t.Fatalf("history refresh: %+v", entries)
++	}
++	requestAccountSync(t, m)
++	m.syncRound(context.Background(), syncPendingProgress)
++	if shelf.Load() != 1 || m.status().Sync.LastSync == 0 {
++		t.Fatal("manual sync did not take priority")
++	}
++	m.syncRound(context.Background(), syncWatchHistory)
++	if m.librarySnapshot().Entries[0].FavoriteAt == 0 || shelf.Load() != 1 {
++		t.Fatal("partial snapshot removed or reloaded favorites")
++	}
++}
++
++func TestTVSyncSwitchDuringPullDefersUncheckedWrite(t *testing.T) {
++	entered, release := make(chan struct{}), make(chan struct{})
++	var uploads atomic.Int32
++	m := loggedFixture(t, func(w http.ResponseWriter, r *http.Request) {
++		switch r.URL.Path {
++		case "/reading/bookapi/read_history/list/v":
++			close(entered)
++			<-release
++			ioJSON(w, `{"code":0,"data":{"data_list":[]}}`)
++		case "/reading/bookapi/read_history/update/v", "/reading/bookapi/read_progress/upload/v":
++			uploads.Add(1)
++			ioJSON(w, `{"code":0}`)
++		default:
++			t.Errorf("unexpected route: %s", r.URL.Path)
++		}
++	})
++	drainAccountWake(m)
++	saveTVProgress(t, m, fixtureSeries, false)
++	done := make(chan struct{})
++	go func() { defer close(done); m.syncRound(context.Background(), syncPendingProgress) }()
++	select {
++	case <-entered:
++	case <-time.After(3 * time.Second):
++		close(release)
++		t.Fatal("sync did not start")
++	}
++	saveTVProgress(t, m, "12345", true)
++	requestAccountSync(t, m)
++	close(release)
++	<-done
++	if s := m.status().Sync; uploads.Load() != 2 || s.Pending != 2 || s.AwaitingConfirmation != 1 || s.State != "queued" || len(m.wake) != 1 || len(m.progressUrgent) != 1 {
++		t.Fatalf("unchecked progress sent or manual sync lost: %+v, uploads=%d", s, uploads.Load())
++	}
++}
+diff --git a/core/cmd/hongguotv/library.go b/core/cmd/hongguotv/library.go
+index f4f5160..9f09495 100644
+--- a/core/cmd/hongguotv/library.go
++++ b/core/cmd/hongguotv/library.go
+@@ -47,15 +47,16 @@ type LibraryData struct {
+
+ type LibraryChange struct {
+-	OwnerID   *string `json:"owner_id,omitempty"`
+-	Action    string  `json:"action"`
+-	Kind      string  `json:"kind,omitempty"`
+-	SeriesID  string  `json:"series_id,omitempty"`
+-	Drama     Drama   `json:"drama"`
+-	Value     *bool   `json:"value,omitempty"`
+-	Episode   int     `json:"episode,omitempty"`
+-	VideoID   string  `json:"video_id,omitempty"`
+-	Position  float64 `json:"position,omitempty"`
+-	Duration  float64 `json:"duration,omitempty"`
+-	Completed bool    `json:"completed,omitempty"`
++	OwnerID       *string `json:"owner_id,omitempty"`
++	Action        string  `json:"action"`
++	Kind          string  `json:"kind,omitempty"`
++	SeriesID      string  `json:"series_id,omitempty"`
++	Drama         Drama   `json:"drama"`
++	Value         *bool   `json:"value,omitempty"`
++	Episode       int     `json:"episode,omitempty"`
++	VideoID       string  `json:"video_id,omitempty"`
++	Position      float64 `json:"position,omitempty"`
++	Duration      float64 `json:"duration,omitempty"`
++	Completed     bool    `json:"completed,omitempty"`
++	FlushProgress bool    `json:"flush_progress,omitempty"`
+ }
+
 diff --git a/core/cmd/hongguotv/ui/app.css b/core/cmd/hongguotv/ui/app.css
 index bbff3eb..d3db04d 100644
 --- a/core/cmd/hongguotv/ui/app.css
@@ -286,7 +1051,7 @@ index bbff3eb..d3db04d 100644
  .danmaku-emoji { display: inline-block; width: 1.15em; height: 1.15em; margin: 0 0.08em; vertical-align: -0.22em; }
  .danmaku-likes { display: inline-block; margin-left: 0.55em; padding: 0.12em 0.45em; border-radius: 1em; background: rgba(255, 255, 255, 0.12); color: #fff; font-size: 0.72em; line-height: 1.25; vertical-align: 0.05em; }
 diff --git a/core/cmd/hongguotv/ui/app.js b/core/cmd/hongguotv/ui/app.js
-index a8f1dd6..0c55786 100644
+index a8f1dd6..d66fd05 100644
 --- a/core/cmd/hongguotv/ui/app.js
 +++ b/core/cmd/hongguotv/ui/app.js
 @@ -72,4 +72,5 @@
@@ -515,7 +1280,24 @@ index a8f1dd6..0c55786 100644
 +      playbackPreferences.danmaku_transparency = normalizeDanmakuTransparency(saved.danmaku_transparency);
        danmakuEnabled = saved.danmaku === true; playbackPreferences.danmaku = danmakuEnabled;
      } catch (error) { /* Invalid preferences fall back to normal playback. */ }
-@@ -5466,5 +5527,10 @@
+@@ -4363,6 +4424,7 @@
+       updateSavedButtons();
+       updateDetailProgress();
+-    } else if (data.logged_in && data.sync && previous && previous.sync && data.sync.last_sync !== previous.sync.last_sync) {
+-      libraryQueue.catch(function () {}).then(loadLibrary);
++    } else if (data.logged_in && data.sync && previous && previous.sync &&
++        (data.sync.last_sync !== previous.sync.last_sync || data.sync.history_revision !== previous.sync.history_revision)) {
++      libraryQueue = libraryQueue.catch(function () {}).then(loadLibrary);
+     }
+     renderAccount();
+@@ -5019,5 +5081,5 @@
+     playback.lastWrite = now;
+     if (completed) playback.completed = true;
+-    return changeLibrary({ action: 'progress', drama: basicDrama(playback.item), episode: playback.episode, video_id: playback.vid,
++    return changeLibrary({ action: 'progress', flush_progress: !!force, drama: basicDrama(playback.item), episode: playback.episode, video_id: playback.vid,
+       position: Math.max(0, Number(video.currentTime) || 0), duration: Number.isFinite(video.duration) ? video.duration : 0, completed: !!playback.completed }, true);
+   }
+@@ -5466,5 +5528,10 @@
    function playbackEngineName() {
      try {
 -      return window.HongguoNativePlayer && window.HongguoNativePlayer.engine ? window.HongguoNativePlayer.engine() : '';
@@ -527,14 +1309,14 @@ index a8f1dd6..0c55786 100644
 +      return engine;
      } catch (ignored) { return ''; }
    }
-@@ -5472,5 +5538,5 @@
+@@ -5472,5 +5539,5 @@
      try {
        var native = window.HongguoNativePlayer;
 -      if (!native || typeof native.engine !== 'function' || native.engine() !== 'mpv') return 'default';
 +      if (!native || playbackEngineName() !== 'mpv') return 'default';
        return typeof native.decoderMode === 'function' && native.decoderMode() === 'mpv_software' ? 'software' : 'auto';
      } catch (ignored) { return 'default'; }
-@@ -5699,4 +5765,20 @@
+@@ -5699,4 +5766,20 @@
      if (!playback) return;
      var mode = typeof effectiveEpisodePrefetchMode === 'function' ? effectiveEpisodePrefetchMode() : 'range';
 +    if (typeof androidShell !== 'undefined' && androidShell) {
@@ -555,14 +1337,14 @@ index a8f1dd6..0c55786 100644
 +    }
      episodePrefetch.maybe({ item: playback.item, series_id: playback.item.series_id, vid: playback.vid,
        episode: playback.episode, quality: playbackPreferences.quality, generation: playback.generation, owner: accountEpoch,
-@@ -5715,4 +5797,6 @@
+@@ -5715,4 +5798,6 @@
        // Warm only the next episode's artwork. This shares the engagement
        // cache with the normal render and never changes the visible counts.
 +      if (playback.warmedTarget === prepared.target) return;
 +      playback.warmedTarget = prepared.target;
        var target = { series_id: prepared.target.series_id, vid: prepared.target.vid };
        var targetEpisode = prepared.target.episode;
-@@ -6178,9 +6262,14 @@
+@@ -6178,9 +6263,14 @@
      if (advancing) {
        clearRangeStallTimer();
 +      var wasWaiting = presentation.waiting;
@@ -578,7 +1360,7 @@ index a8f1dd6..0c55786 100644
 +      }
      }
      finishPlaybackPreparation(playback);
-@@ -10361,4 +10450,9 @@
+@@ -10361,4 +10451,9 @@
      });
    });
 +  document.querySelectorAll('.ui-scale-action').forEach(function (button) {
@@ -588,7 +1370,7 @@ index a8f1dd6..0c55786 100644
 +  });
    document.querySelectorAll('.startup-page-action').forEach(function (button) {
      button.addEventListener('click', function () {
-@@ -10854,34 +10948,48 @@
+@@ -10854,34 +10949,48 @@
      var preview = document.getElementById('danmaku-size-preview');
      if (!preview) return;
 -    function render() {
@@ -656,7 +1438,7 @@ index a8f1dd6..0c55786 100644
 +      for (var i = 0; i < lines.length; i += 1) applyDanmakuOpacity(lines[i]);
      });
      if (window.HongguoI18n && typeof window.HongguoI18n.onChange === 'function') window.HongguoI18n.onChange(render);
-@@ -10925,4 +11033,13 @@
+@@ -10925,4 +11034,13 @@
      } catch (error) { initialHomeProgram = null; }
      if (initialHomeProgram && window.HongguoTV.openHomeProgram(initialHomeProgram)) return;
 +    var restoreSettingsFocus = window.HongguoUiScale ? window.HongguoUiScale.consumeRestoreFocus(window.sessionStorage) : '';
@@ -1122,6 +1904,28 @@ index 6f8944b..d2c0134 100644
 +    assert f"application-label:'{label}'" in badging
      signature = subprocess.check_output([str(tools / 'apksigner'), 'verify', '--verbose', '--print-certs', str(apk)], text=True)
      signer = re.findall(r'Signer #\d+ certificate SHA-256 digest: ([0-9a-f]+)', signature)
+diff --git a/tests/account-sync-feedback.test.cjs b/tests/account-sync-feedback.test.cjs
+index 00969dc..4d56f9b 100644
+--- a/tests/account-sync-feedback.test.cjs
++++ b/tests/account-sync-feedback.test.cjs
+@@ -268,2 +268,17 @@ test('accepted cloud progress awaiting readback never claims completed sync', ()
+   assert.equal(f.nodes['account-sync-state'].textContent, '已同步');
+ });
++
++test('partial progress refresh updates the library once without a new full sync timestamp', async () => {
++  const f = fixture(), c = f.context;
++  f.acceptProduction();
++  let reloads = 0;
++  c.loadLibrary = () => { reloads++; };
++  const data = status();
++  data.sync.history_revision = 1;
++  c.acceptAccountStatus(data);
++  await settle();
++  assert.equal(reloads, 1);
++  c.acceptAccountStatus(data);
++  await settle();
++  assert.equal(reloads, 1);
++});
 diff --git a/tests/danmaku-size.test.cjs b/tests/danmaku-size.test.cjs
 index 360f5de..ae7a461 100644
 --- a/tests/danmaku-size.test.cjs
@@ -1287,6 +2091,21 @@ index 360f5de..ae7a461 100644
 +  assert.equal(f.c.danmakuNext,1,'consume the line once');
    assert.equal(f.c.danmakuLast,10000);
    layer.clientHeight=135;
+diff --git a/tests/library-request.test.cjs b/tests/library-request.test.cjs
+index 371ee85..0238178 100644
+--- a/tests/library-request.test.cjs
++++ b/tests/library-request.test.cjs
+@@ -122,2 +122,10 @@ test('server validation failures stay visible and later progress writes can reco
+   assert.equal(calls, 2, 'one failed write must not poison the record queue');
+ });
++
++test('forced playback saves bypass the cloud debounce, normal saves use it', async () => {
++  const {c, requests} = fixture('12345');
++  c.activePlayback = {item: {series_id: '123', title: 'fixture'}, started: true, lastWrite: 0, episode: 1, vid: '456'};
++  await c.saveProgress(false);
++  await c.saveProgress(true);
++  assert.deepEqual(requests.map(r => r.request.flush_progress), [false, true]);
++});
 diff --git a/tests/native-player-units.test.cjs b/tests/native-player-units.test.cjs
 index 032f55b..2dd1134 100644
 --- a/tests/native-player-units.test.cjs
