@@ -269,7 +269,7 @@ index 64602e2..8f2a080 100644
          UpdatePolicy.validate("app", 9, "0.2.7", 23, 100, sha, url, "app", 9, "0.2.7");
      }
 diff --git a/core/cmd/hongguotv/ui/app.css b/core/cmd/hongguotv/ui/app.css
-index de22552..f7e6145 100644
+index bbff3eb..d3db04d 100644
 --- a/core/cmd/hongguotv/ui/app.css
 +++ b/core/cmd/hongguotv/ui/app.css
 @@ -20,4 +20,5 @@ button:focus { outline: none; }
@@ -278,17 +278,31 @@ index de22552..f7e6145 100644
 +html.ui-scaled .app-shell { min-width: 0; min-height: 0; }
  .sidebar { display: flex; flex: 0 0 200px; flex-direction: column; overflow-y: auto; min-height: 0; padding: 20px 15px 16px; background: #15151c; border-right: 1px solid rgba(255,255,255,.04); scrollbar-width: none; }
  .sidebar::-webkit-scrollbar { display: none; }
+@@ -479,4 +480,6 @@ html.android-shell #playback-command-menu { display: none !important; }
+ .danmaku-layer.is-region-quarter { top: 8%; bottom: 67%; }
+ .danmaku-line { position: absolute; left: 100%; white-space: nowrap; color: #fff; font-size: 22px; line-height: 1.4; font-weight: 600; text-shadow: 1px 1px 3px #000, -1px -1px 2px #000; animation: danmaku-travel 9s linear forwards; }
++html.tv-shell .danmaku-layer { contain: layout paint; }
++html.tv-shell .danmaku-layer .danmaku-line { will-change: transform; text-shadow: 1px 1px 1px #000, -1px -1px 0 #000; }
+ .danmaku-emoji { display: inline-block; width: 1.15em; height: 1.15em; margin: 0 0.08em; vertical-align: -0.22em; }
+ .danmaku-likes { display: inline-block; margin-left: 0.55em; padding: 0.12em 0.45em; border-radius: 1em; background: rgba(255, 255, 255, 0.12); color: #fff; font-size: 0.72em; line-height: 1.25; vertical-align: 0.05em; }
 diff --git a/core/cmd/hongguotv/ui/app.js b/core/cmd/hongguotv/ui/app.js
-index bc43658..32f1a04 100644
+index a8f1dd6..0c55786 100644
 --- a/core/cmd/hongguotv/ui/app.js
 +++ b/core/cmd/hongguotv/ui/app.js
-@@ -71,4 +71,5 @@
+@@ -72,4 +72,5 @@
      recommendationDirection: '.recommendation-direction-action',
      sidebarDisplay: '.sidebar-display-action',
 +    uiScale: '.ui-scale-action',
      startupPage: '.startup-page-action',
      autoCinema: '.auto-cinema-action',
-@@ -187,4 +188,27 @@
+@@ -78,5 +79,5 @@
+     portraitBackground: '.portrait-background-action',
+     danmakuRegion: '.danmaku-region-action',
+-    danmakuSize: '.danmaku-size-action',
++    danmakuSize: '.danmaku-size-action, .danmaku-transparency-action',
+     episodePrefetch: '.episode-prefetch-action',
+     playbackRoute: '.playback-route-action',
+@@ -188,4 +189,27 @@
      }
    });
 +  var uiScaleCard = document.getElementById('ui-scale-settings');
@@ -316,11 +330,120 @@ index bc43658..32f1a04 100644
 +  }) : null;
    var startupPageSettings = window.HongguoStartupPage.create({
      storage: sidebarStorage,
-@@ -1054,13 +1078,14 @@
+@@ -286,4 +310,5 @@
+   var danmakuRequest = null;
+   var danmakuRows = [];
++  var danmakuNext = 0;
+   var danmakuWindow = -1;
+   var danmakuBusy = false;
+@@ -573,5 +598,5 @@
+   });
+   var applicationInBackground = false;
+-  var playbackPreferences = { speed: 1, volume: 100, quality: '', danmaku: false, danmaku_region: 'current', danmaku_size: 100, prefetch_mode: 'full', portrait_background: 'black' };
++  var playbackPreferences = { speed: 1, volume: 100, quality: '', danmaku: false, danmaku_region: 'current', danmaku_size: 100, danmaku_transparency: 0, prefetch_mode: 'full', portrait_background: 'black' };
+   var episodePrefetchSettings = null;
+   var recommendationDirectionSettings = null;
+@@ -995,4 +1020,13 @@
+     return [100, 125, 150, 175, 200].indexOf(value) >= 0 ? value : 100;
+   }
++  function normalizeDanmakuTransparency(value) {
++    return [0, 20, 40, 60, 80].indexOf(value) >= 0 ? value : 0;
++  }
++  function applyDanmakuOpacity(line) {
++    // Keep opacity on each moving line to avoid compositing a translucent
++    // surface the size of the entire video overlay.
++    var transparency = normalizeDanmakuTransparency(playbackPreferences.danmaku_transparency);
++    line.style.opacity = String((100 - transparency) / 100);
++  }
+   function danmakuFontSize() {
+     return 22 * normalizeDanmakuSize(playbackPreferences.danmaku_size) / 100;
+@@ -1005,4 +1039,7 @@
+     if (playbackPreferences.danmaku_region === 'quarter') layer.classList.add('is-region-quarter');
+   }
++  function danmakuLaneLimit() {
++    return playbackPreferences.danmaku_region === 'half' ? 6 : 4;
++  }
+   function danmakuLaneLayout(layer) {
+     var font = danmakuFontSize();
+@@ -1012,20 +1049,28 @@
+     var occupied = Math.ceil(font * 1.6);
+     var step = Math.ceil(38 * font / 22);
+-    var maximum = playbackPreferences.danmaku_region === 'half' ? 6 : 4;
+-    var lanes = Math.max(0, Math.min(maximum, Math.floor((height - occupied) / step) + 1));
++    var lanes = Math.max(0, Math.min(danmakuLaneLimit(), Math.floor((height - occupied) / step) + 1));
+     return { count: lanes, step: step, font: font };
+   }
+   function availableDanmakuLane(layer, layout) {
+-    // At most eight live comments are checked, only when a comment is due
+-    // and the existing 700ms emission throttle allows it. Keep CSS motion;
+-    // do not introduce a frame loop or change playback timing.
+-    var blocked = [], edge = layer.getBoundingClientRect().right - Math.max(12, layout.font / 2);
+-    for (var i = 0; i < layer.children.length; i += 1) {
+-      var line = layer.children[i];
+-      if (line.getBoundingClientRect().right > edge) blocked[Math.round(parseFloat(line.style.top) / layout.step)] = true;
+-    }
+-    for (var offset = 0; offset < layout.count; offset += 1) {
+-      var lane = (danmakuLane + offset) % layout.count;
+-      if (!blocked[lane]) return lane;
++    // Inline top is fixed for the life of a line. Only sample animated
++    // rectangles when every lane already contains a comment.
++    var lines = layer.children, occupied = [], i, lane, offset;
++    for (i = 0; i < lines.length; i += 1) {
++      lane = Math.round(parseFloat(lines[i].style.top) / layout.step);
++      if (!occupied[lane]) occupied[lane] = [];
++      occupied[lane].push(lines[i]);
++    }
++    for (offset = 0; offset < layout.count; offset += 1) {
++      lane = (danmakuLane + offset) % layout.count;
++      if (!occupied[lane]) return lane;
++    }
++    var edge = layer.getBoundingClientRect().right - Math.max(12, layout.font / 2);
++    for (offset = 0; offset < layout.count; offset += 1) {
++      lane = (danmakuLane + offset) % layout.count;
++      var row = occupied[lane];
++      for (i = row.length - 1; i >= 0; i -= 1) {
++        if (row[i].getBoundingClientRect().right > edge) break;
++      }
++      if (i < 0) return lane;
      }
-     var layer = document.getElementById('danmaku-layer'); var last = danmakuLast;
--    var layout = danmakuLaneLayout(layer);
--    if (!layout.count) return;
+     return -1;
+@@ -1033,5 +1078,5 @@
+   function resetDanmaku() {
+     ++danmakuGeneration; if (danmakuRequest) danmakuRequest.abort(); danmakuRequest = null;
+-    danmakuRows = []; danmakuWindow = -1; danmakuBusy = false; danmakuLast = -1;
++    danmakuRows = []; danmakuNext = 0; danmakuWindow = -1; danmakuBusy = false; danmakuLast = -1;
+     danmakuLane = 0;
+     document.getElementById('danmaku-layer').innerHTML = '';
+@@ -1058,5 +1103,5 @@
+     var now = Math.floor(video.currentTime * 1000); var windowStart = Math.floor(now / 30000) * 30000;
+     if (danmakuWindow !== windowStart && !danmakuBusy) {
+-      danmakuWindow = windowStart; danmakuBusy = true; danmakuRows = [];
++      danmakuWindow = windowStart; danmakuBusy = true; danmakuRows = []; danmakuNext = 0;
+       var generation = danmakuGeneration;
+       danmakuRequest = typeof AbortController === 'function' ? new AbortController() : null;
+@@ -1064,24 +1109,32 @@
+       fetchData('/api/v1/danmaku?' + params, danmakuRequest ? { signal: danmakuRequest.signal } : {}).then(function (data) {
+         if (generation !== danmakuGeneration) return;
+-        danmakuRows = (data.items || []).filter(function (item) { return item.offset_ms >= now - 1500 && item.offset_ms < windowStart + 30000; });
++        danmakuRows = (data.items || []).filter(function (item) { return item.offset_ms >= now - 1500 && item.offset_ms < windowStart + 30000; })
++          .sort(function (a, b) { return a.offset_ms - b.offset_ms; });
+       }).catch(function (error) { if (generation === danmakuGeneration && error.name !== 'AbortError') showNotice(uiText('ui.danmakuUnavailable', '弹幕暂时不可用，可关闭后重试')); })
+         .then(function () { if (generation === danmakuGeneration) { danmakuBusy = false; danmakuRequest = null; } });
+     }
+-    var layer = document.getElementById('danmaku-layer'); var last = danmakuLast;
++    if (danmakuNext >= danmakuRows.length || now - danmakuLast < 700) return;
++    // CSS travel takes 9 seconds of real time even at 2x playback. Spread
++    // TV launches over that interval instead of filling the overlay in bursts.
++    var tv = androidShell || webosShell;
++    var limit = tv ? danmakuLaneLimit() : 8;
++    if (tv && danmakuLast >= 0 && now - danmakuLast < 9000 * (video.playbackRate || 1) / limit) return;
++    while (danmakuNext < danmakuRows.length && danmakuRows[danmakuNext].offset_ms < now - 2000) danmakuNext++;
++    var item = danmakuRows[danmakuNext];
++    if (!item || item.offset_ms > now) return;
++    var layer = document.getElementById('danmaku-layer');
++    if (layer.children.length >= limit) return;
+     var layout = danmakuLaneLayout(layer);
+     if (!layout.count) return;
 -    var lane = -2;
 -    danmakuRows.forEach(function (item) {
 -      if (item.shown || item.offset_ms > now || now - last < 700 || layer.children.length >= 8) return;
@@ -328,31 +451,38 @@ index bc43658..32f1a04 100644
 -      if (lane === -2) lane = availableDanmakuLane(layer, layout);
 -      if (lane < 0) return;
 -      item.shown = true; last = now; danmakuLast = now;
-+    if (!danmakuRows.length || now - last < 700 || layer.children.length >= 8) return;
-+    // Only measure the overlay when a comment is due.
-+    danmakuRows.some(function (item) {
-+      if (item.shown || item.offset_ms > now) return false;
-+      if (item.offset_ms < now - 2000) { item.shown = true; return false; }
-+      var layout = danmakuLaneLayout(layer);
-+      if (!layout.count) return true;
-+      var lane = availableDanmakuLane(layer, layout);
-+      if (lane < 0) return true;
-+      item.shown = true; danmakuLast = now;
-       var line = HongguoDanmakuContent.createLine(document, item, HongguoEngagement.countText);
-       line.style.fontSize = layout.font + 'px';
-@@ -1068,4 +1093,5 @@
-       danmakuLane = lane + 1;
-       line.addEventListener('animationend', function () { line.remove(); }); layer.appendChild(line);
-+      return true;
-     });
+-      var line = HongguoDanmakuContent.createLine(document, item, HongguoEngagement.countText);
+-      line.style.fontSize = layout.font + 'px';
+-      line.style.top = lane * layout.step + 'px';
+-      danmakuLane = lane + 1;
+-      line.addEventListener('animationend', function () { line.remove(); }); layer.appendChild(line);
+-    });
++    var lane = availableDanmakuLane(layer, layout);
++    if (lane < 0) return;
++    var line = HongguoDanmakuContent.createLine(document, item, HongguoEngagement.countText);
++    applyDanmakuOpacity(line);
++    line.style.fontSize = layout.font + 'px';
++    line.style.top = lane * layout.step + 'px';
++    danmakuNext++;
++    danmakuLast = now;
++    danmakuLane = lane + 1;
++    line.addEventListener('animationend', function () { line.remove(); }); layer.appendChild(line);
    }
-@@ -1388,4 +1414,5 @@
+
+@@ -1404,4 +1457,5 @@
      if (element.classList.contains('recommendation-direction-action')) return 'recommendationDirection';
      if (element.classList.contains('sidebar-display-action')) return 'sidebarDisplay';
 +    if (element.classList.contains('ui-scale-action')) return 'uiScale';
      if (element.classList.contains('startup-page-action')) return 'startupPage';
      if (element.classList.contains('auto-cinema-action')) return 'autoCinema';
-@@ -2059,4 +2086,10 @@
+@@ -1410,5 +1464,5 @@
+     if (element.classList.contains('portrait-background-action')) return 'portraitBackground';
+     if (element.classList.contains('danmaku-region-action')) return 'danmakuRegion';
+-    if (element.classList.contains('danmaku-size-action')) return 'danmakuSize';
++    if (element.classList.contains('danmaku-size-action') || element.classList.contains('danmaku-transparency-action')) return 'danmakuSize';
+     if (element.classList.contains('episode-prefetch-action')) return 'episodePrefetch';
+     if (element.classList.contains('playback-route-action')) return 'playbackRoute';
+@@ -2087,4 +2141,10 @@
        if (direction === 'left' || direction === 'right') return moveWithinZone(zone, current, direction) || (direction === 'left' ? activeSidebar() : null);
        if (direction === 'up') return firstVisible('#playback-repair-check') || firstVisible('#playback-repair-toggle') || firstVisible('.announcement-action') || activeSidebar();
 +      if (direction === 'down') return firstVisible('.ui-scale-action[aria-pressed="true"]') || firstVisible('.ui-scale-action') || firstVisible('.startup-page-action[aria-pressed="true"]') || firstVisible('.startup-page-action') || firstVisible('.locale-action[aria-pressed="true"]') || firstVisible('.locale-action');
@@ -363,14 +493,29 @@ index bc43658..32f1a04 100644
 +      if (direction === 'up') return selectedSidebarDisplay() || activeSidebar();
        if (direction === 'down') return firstVisible('.startup-page-action[aria-pressed="true"]') || firstVisible('.startup-page-action') || firstVisible('.locale-action[aria-pressed="true"]') || firstVisible('.locale-action');
        return null;
-@@ -2064,5 +2097,5 @@
+@@ -2092,5 +2152,5 @@
      if (zone === 'startupPage') {
        if (direction === 'left' || direction === 'right') return moveWithinZone(zone, current, direction) || (direction === 'left' ? activeSidebar() : null);
 -      if (direction === 'up') return selectedSidebarDisplay() || activeSidebar();
 +      if (direction === 'up') return firstVisible('.ui-scale-action[aria-pressed="true"]') || firstVisible('.ui-scale-action') || selectedSidebarDisplay() || activeSidebar();
        if (direction === 'down') return firstVisible('.locale-action[aria-pressed="true"]') || firstVisible('.locale-action') || firstVisible('.recommendation-direction-action[aria-pressed="true"]') || firstVisible('.recommendation-direction-action') || firstVisible('.auto-cinema-action') || firstVisible('.webos-audio-action') || firstVisible('.portrait-background-action[aria-pressed="true"]') || firstVisible('.portrait-background-action') || firstVisible('.danmaku-region-action[aria-pressed="true"]') || firstVisible('.danmaku-region-action') || firstVisible('.danmaku-size-action[aria-pressed="true"]') || firstVisible('.danmaku-size-action') || firstVisible('.episode-prefetch-action[aria-pressed="true"]') || firstVisible('.episode-prefetch-action') || selectedStandardPlayback() || firstVisible('.playback-mode-action[aria-pressed="true"]') || firstVisible('.playback-mode-action') || firstVisible('.windows-playback-action[aria-pressed="true"]') || firstVisible('.windows-playback-action') || firstVisible('.desktop-mini-titlebar-action') || firstVisible('.app-update-action');
        return null;
-@@ -5428,5 +5461,10 @@
+@@ -2179,6 +2239,6 @@
+     if (zone === 'danmakuSize') {
+       if (direction === 'left' || direction === 'right') return moveWithinZone(zone, current, direction) || (direction === 'left' ? activeSidebar() : null);
+-      if (direction === 'up') return moveGrid('.danmaku-size-action', current, direction) || firstVisible('.danmaku-region-action[aria-pressed="true"]') || firstVisible('.danmaku-region-action') || activeSidebar();
+-      if (direction === 'down') return moveGrid('.danmaku-size-action', current, direction) || firstVisible('.episode-prefetch-action[aria-pressed="true"]') || firstVisible('.episode-prefetch-action') || selectedStandardPlayback() || firstVisible('.playback-mode-action[aria-pressed="true"]') || firstVisible('.playback-mode-action') || firstVisible('.windows-playback-action[aria-pressed="true"]') || firstVisible('.windows-playback-action') || firstVisible('.desktop-mini-titlebar-action') || firstVisible('.app-update-action');
++      if (direction === 'up') return moveGrid('.danmaku-size-action, .danmaku-transparency-action', current, direction) || firstVisible('.danmaku-region-action[aria-pressed="true"]') || firstVisible('.danmaku-region-action') || activeSidebar();
++      if (direction === 'down') return moveGrid('.danmaku-size-action, .danmaku-transparency-action', current, direction) || firstVisible('.episode-prefetch-action[aria-pressed="true"]') || firstVisible('.episode-prefetch-action') || selectedStandardPlayback() || firstVisible('.playback-mode-action[aria-pressed="true"]') || firstVisible('.playback-mode-action') || firstVisible('.windows-playback-action[aria-pressed="true"]') || firstVisible('.windows-playback-action') || firstVisible('.desktop-mini-titlebar-action') || firstVisible('.app-update-action');
+       return null;
+     }
+@@ -3173,4 +3233,5 @@
+       playbackPreferences.danmaku_region = normalizeDanmakuRegion(saved.danmaku_region);
+       playbackPreferences.danmaku_size = normalizeDanmakuSize(saved.danmaku_size);
++      playbackPreferences.danmaku_transparency = normalizeDanmakuTransparency(saved.danmaku_transparency);
+       danmakuEnabled = saved.danmaku === true; playbackPreferences.danmaku = danmakuEnabled;
+     } catch (error) { /* Invalid preferences fall back to normal playback. */ }
+@@ -5466,5 +5527,10 @@
    function playbackEngineName() {
      try {
 -      return window.HongguoNativePlayer && window.HongguoNativePlayer.engine ? window.HongguoNativePlayer.engine() : '';
@@ -382,14 +527,14 @@ index bc43658..32f1a04 100644
 +      return engine;
      } catch (ignored) { return ''; }
    }
-@@ -5434,5 +5472,5 @@
+@@ -5472,5 +5538,5 @@
      try {
        var native = window.HongguoNativePlayer;
 -      if (!native || typeof native.engine !== 'function' || native.engine() !== 'mpv') return 'default';
 +      if (!native || playbackEngineName() !== 'mpv') return 'default';
        return typeof native.decoderMode === 'function' && native.decoderMode() === 'mpv_software' ? 'software' : 'auto';
      } catch (ignored) { return 'default'; }
-@@ -5661,4 +5699,20 @@
+@@ -5699,4 +5765,20 @@
      if (!playback) return;
      var mode = typeof effectiveEpisodePrefetchMode === 'function' ? effectiveEpisodePrefetchMode() : 'range';
 +    if (typeof androidShell !== 'undefined' && androidShell) {
@@ -410,14 +555,14 @@ index bc43658..32f1a04 100644
 +    }
      episodePrefetch.maybe({ item: playback.item, series_id: playback.item.series_id, vid: playback.vid,
        episode: playback.episode, quality: playbackPreferences.quality, generation: playback.generation, owner: accountEpoch,
-@@ -5677,4 +5731,6 @@
+@@ -5715,4 +5797,6 @@
        // Warm only the next episode's artwork. This shares the engagement
        // cache with the normal render and never changes the visible counts.
 +      if (playback.warmedTarget === prepared.target) return;
 +      playback.warmedTarget = prepared.target;
        var target = { series_id: prepared.target.series_id, vid: prepared.target.vid };
        var targetEpisode = prepared.target.episode;
-@@ -6140,9 +6196,14 @@
+@@ -6178,9 +6262,14 @@
      if (advancing) {
        clearRangeStallTimer();
 +      var wasWaiting = presentation.waiting;
@@ -433,7 +578,7 @@ index bc43658..32f1a04 100644
 +      }
      }
      finishPlaybackPreparation(playback);
-@@ -10195,4 +10256,9 @@
+@@ -10361,4 +10450,9 @@
      });
    });
 +  document.querySelectorAll('.ui-scale-action').forEach(function (button) {
@@ -443,7 +588,75 @@ index bc43658..32f1a04 100644
 +  });
    document.querySelectorAll('.startup-page-action').forEach(function (button) {
      button.addEventListener('click', function () {
-@@ -10759,4 +10825,13 @@
+@@ -10854,34 +10948,48 @@
+     var preview = document.getElementById('danmaku-size-preview');
+     if (!preview) return;
+-    function render() {
+-      var size = normalizeDanmakuSize(playbackPreferences.danmaku_size);
+-      document.querySelectorAll('.danmaku-size-action').forEach(function (button) {
+-        var selected = Number(button.getAttribute('data-size')) === size;
++    function markSelected(name, value) {
++      document.querySelectorAll('.danmaku-' + name + '-action').forEach(function (button) {
++        var selected = Number(button.getAttribute('data-' + name)) === value;
+         button.classList.toggle('account-primary', selected);
+         button.setAttribute('aria-pressed', selected ? 'true' : 'false');
+       });
++    }
++    function render() {
++      var size = normalizeDanmakuSize(playbackPreferences.danmaku_size);
++      var transparency = normalizeDanmakuTransparency(playbackPreferences.danmaku_transparency);
++      markSelected('size', size);
++      markSelected('transparency', transparency);
+       var line = HongguoDanmakuContent.createLine(document, {
+         text: uiText('settings.danmakuSizeSample', '太精彩了 [笑哭]'), likes: 128
+       }, HongguoEngagement.countText);
+       line.style.fontSize = danmakuFontSize() + 'px';
++      applyDanmakuOpacity(line);
+       preview.innerHTML = '';
+       preview.appendChild(line);
+       document.getElementById('danmaku-size-state').textContent = uiText('settings.danmakuSizeCurrent', '当前字号：{size}%', { size: size });
+-    }
+-    document.querySelectorAll('.danmaku-size-action').forEach(function (button) {
+-      button.addEventListener('click', function () {
+-        var previous = playbackPreferences.danmaku_size;
+-        var next = normalizeDanmakuSize(Number(button.getAttribute('data-size')));
+-        if (next === previous) return;
+-        playbackPreferences.danmaku_size = next;
+-        if (!savePlaybackPreferences()) {
+-          playbackPreferences.danmaku_size = previous;
+-          document.getElementById('danmaku-size-state').textContent = uiText('settings.saveFailed', '设置未能保存，请重试。');
+-          return;
+-        }
+-        resetDanmaku();
+-        render();
+-        tickDanmaku();
++      document.getElementById('danmaku-transparency-state').textContent = uiText('settings.danmakuTransparencyCurrent', '弹幕透明度：{value}%', { value: transparency });
++    }
++    function bind(name, normalize, apply) {
++      var key = 'danmaku_' + name;
++      document.querySelectorAll('.danmaku-' + name + '-action').forEach(function (button) {
++        button.addEventListener('click', function () {
++          var previous = playbackPreferences[key];
++          var next = normalize(Number(button.getAttribute('data-' + name)));
++          if (next === previous) return;
++          playbackPreferences[key] = next;
++          if (!savePlaybackPreferences()) {
++            playbackPreferences[key] = previous;
++            document.getElementById('danmaku-' + name + '-state').textContent = uiText('settings.saveFailed', '设置未能保存，请重试。');
++            return;
++          }
++          apply();
++          render();
++        });
+       });
++    }
++    bind('size', normalizeDanmakuSize, function () { resetDanmaku(); tickDanmaku(); });
++    bind('transparency', normalizeDanmakuTransparency, function () {
++      var lines = document.getElementById('danmaku-layer').children;
++      for (var i = 0; i < lines.length; i += 1) applyDanmakuOpacity(lines[i]);
+     });
+     if (window.HongguoI18n && typeof window.HongguoI18n.onChange === 'function') window.HongguoI18n.onChange(render);
+@@ -10925,4 +11033,13 @@
      } catch (error) { initialHomeProgram = null; }
      if (initialHomeProgram && window.HongguoTV.openHomeProgram(initialHomeProgram)) return;
 +    var restoreSettingsFocus = window.HongguoUiScale ? window.HongguoUiScale.consumeRestoreFocus(window.sessionStorage) : '';
@@ -457,8 +670,18 @@ index bc43658..32f1a04 100644
 +    }
      var page = startupPageSettings.page();
      var target = page !== 'recommend' && document.querySelector('.side-item[data-page="' + page + '"]');
+diff --git a/core/cmd/hongguotv/ui/danmaku-content.js b/core/cmd/hongguotv/ui/danmaku-content.js
+index 935b3ff..e59fbbb 100644
+--- a/core/cmd/hongguotv/ui/danmaku-content.js
++++ b/core/cmd/hongguotv/ui/danmaku-content.js
+@@ -36,4 +36,5 @@
+     image.className = 'danmaku-emoji'; image.alt = token;
+     image.width = 26; image.height = 26; image.draggable = false;
++    image.decoding = 'async';
+     image.addEventListener('error', function () {
+       if (image.parentNode) image.parentNode.replaceChild(document.createTextNode(token), image);
 diff --git a/core/cmd/hongguotv/ui/index.html b/core/cmd/hongguotv/ui/index.html
-index daef3d0..48fa845 100644
+index 80e575f..0f047d1 100644
 --- a/core/cmd/hongguotv/ui/index.html
 +++ b/core/cmd/hongguotv/ui/index.html
 @@ -6,4 +6,5 @@
@@ -467,7 +690,7 @@ index daef3d0..48fa845 100644
 +  <script src="/ui-scale.js"></script>
    <script src="/locales/zh-CN.js"></script>
    <script src="/locales/zh-TW.js"></script>
-@@ -417,4 +418,19 @@
+@@ -430,4 +431,19 @@
            <p id="sidebar-display-state" role="status" aria-live="polite"></p>
          </div>
 +        <div class="settings-card app-update-card is-hidden" id="ui-scale-settings" data-settings-group="interface">
@@ -487,11 +710,52 @@ index daef3d0..48fa845 100644
 +        </div>
          <div class="settings-card app-update-card" id="startup-page-settings" data-settings-group="interface">
            <h2 data-i18n="settings.startupPage">启动页面</h2>
+@@ -478,8 +494,9 @@
+         </div>
+         <div class="settings-card app-update-card" id="danmaku-size-settings" data-settings-group="danmaku">
+-          <h2 data-i18n="settings.danmakuSize">弹幕字号</h2>
+-          <p data-i18n="settings.danmakuSizeDescription">默认保持原有大小，最大可放大至 200%。表情与点赞数同步放大。</p>
+-          <div class="danmaku-size-preview" id="danmaku-size-preview" role="img" data-i18n-aria-label="settings.danmakuSizePreview" aria-label="弹幕字号预览"></div>
+-          <div class="app-update-actions danmaku-size-actions">
++          <h2 data-i18n="settings.danmakuSize">弹幕字号与透明度</h2>
++          <p data-i18n="settings.danmakuSizeDescription">透明度越高，弹幕越淡。文字、表情和点赞数会一起调整。</p>
++          <div class="danmaku-size-preview" id="danmaku-size-preview" role="img" data-i18n-aria-label="settings.danmakuSizePreview" aria-label="弹幕效果预览"></div>
++          <p id="danmaku-size-state" role="status" aria-live="polite"></p>
++          <div class="app-update-actions danmaku-size-actions" role="group" aria-labelledby="danmaku-size-state">
+             <button class="danmaku-size-action account-action" data-size="100" data-focus="danmaku-size-100" aria-pressed="true" data-i18n="settings.danmakuSize100">100% 默认</button>
+             <button class="danmaku-size-action account-action" data-size="125" data-focus="danmaku-size-125" aria-pressed="false" data-i18n="settings.danmakuSize125">125% 较大</button>
+@@ -488,5 +505,12 @@
+             <button class="danmaku-size-action account-action" data-size="200" data-focus="danmaku-size-200" aria-pressed="false" data-i18n="settings.danmakuSize200">200% 特大</button>
+           </div>
+-          <p id="danmaku-size-state" role="status" aria-live="polite"></p>
++          <p id="danmaku-transparency-state" role="status" aria-live="polite"></p>
++          <div class="app-update-actions danmaku-size-actions" role="group" aria-labelledby="danmaku-transparency-state">
++            <button class="danmaku-transparency-action account-action" data-transparency="0" data-focus="danmaku-transparency-0" aria-pressed="true" data-i18n="settings.danmakuOpaque">0% 不透明</button>
++            <button class="danmaku-transparency-action account-action" data-transparency="20" data-focus="danmaku-transparency-20" aria-pressed="false">20%</button>
++            <button class="danmaku-transparency-action account-action" data-transparency="40" data-focus="danmaku-transparency-40" aria-pressed="false">40%</button>
++            <button class="danmaku-transparency-action account-action" data-transparency="60" data-focus="danmaku-transparency-60" aria-pressed="false">60%</button>
++            <button class="danmaku-transparency-action account-action" data-transparency="80" data-focus="danmaku-transparency-80" aria-pressed="false">80%</button>
++          </div>
+         </div>
+         <div class="settings-card app-update-card is-hidden" id="episode-prefetch-settings" data-settings-group="playback">
 diff --git a/core/cmd/hongguotv/ui/locales/ja-JP.js b/core/cmd/hongguotv/ui/locales/ja-JP.js
-index e0eb065..ef6e64d 100644
+index b7d138c..005b599 100644
 --- a/core/cmd/hongguotv/ui/locales/ja-JP.js
 +++ b/core/cmd/hongguotv/ui/locales/ja-JP.js
-@@ -527,4 +527,16 @@
+@@ -266,7 +266,9 @@
+   "settings.portraitBackgroundBlack": "黒",
+   "settings.portraitBackgroundBlur": "動的ぼかし",
+-  "settings.danmakuSize": "弾幕の文字サイズ",
+-  "settings.danmakuSizeDescription": "標準サイズから最大 200% まで拡大できます。絵文字といいね数も拡大します。",
+-  "settings.danmakuSizePreview": "弾幕の文字サイズのプレビュー",
++  "settings.danmakuSize": "弾幕の文字サイズと透明度",
++  "settings.danmakuSizeDescription": "透明度を上げると、文字、絵文字、いいね数が薄く表示されます。",
++  "settings.danmakuSizePreview": "弾幕のプレビュー",
++  "settings.danmakuTransparencyCurrent": "弾幕の透明度：{value}%",
++  "settings.danmakuOpaque": "0% 不透明",
+   "settings.danmakuSize100": "100% 標準",
+   "settings.danmakuSize125": "125% やや大",
+@@ -532,4 +534,16 @@
    "settings.sidebarExpanded": "展開表示",
    "settings.sidebarIcons": "アイコンのみ",
 +  "settings.uiScale": "画面スケーリング",
@@ -509,10 +773,23 @@ index e0eb065..ef6e64d 100644
    "settings.autoCinema": "再生中はサイドバーを非表示",
    "settings.autoCinemaDescription": "カードから単一作品を再生すると左側メニューを隠します。再生コントロールと自動非表示は既存の動作を維持し、おすすめページには適用されません。",
 diff --git a/core/cmd/hongguotv/ui/locales/zh-CN.js b/core/cmd/hongguotv/ui/locales/zh-CN.js
-index 7739982..c79a9e5 100644
+index 5008ae5..bdebb07 100644
 --- a/core/cmd/hongguotv/ui/locales/zh-CN.js
 +++ b/core/cmd/hongguotv/ui/locales/zh-CN.js
-@@ -530,4 +530,16 @@
+@@ -269,7 +269,9 @@
+   "settings.portraitBackgroundBlack": "黑色",
+   "settings.portraitBackgroundBlur": "动态模糊",
+-  "settings.danmakuSize": "弹幕字号",
+-  "settings.danmakuSizeDescription": "默认保持原有大小，最大可放大至 200%。表情与点赞数同步放大。",
+-  "settings.danmakuSizePreview": "弹幕字号预览",
++  "settings.danmakuSize": "弹幕字号与透明度",
++  "settings.danmakuSizeDescription": "透明度越高，弹幕越淡。文字、表情和点赞数会一起调整。",
++  "settings.danmakuSizePreview": "弹幕效果预览",
++  "settings.danmakuTransparencyCurrent": "弹幕透明度：{value}%",
++  "settings.danmakuOpaque": "0% 不透明",
+   "settings.danmakuSize100": "100% 默认",
+   "settings.danmakuSize125": "125% 较大",
+@@ -535,4 +537,16 @@
      'settings.sidebarExpanded': '展开显示',
      'settings.sidebarIcons': '仅显示图标',
 +    'settings.uiScale': '界面比例',
@@ -530,10 +807,23 @@ index 7739982..c79a9e5 100644
      'settings.autoCinema': '播放时隐藏侧边栏',
      'settings.autoCinemaDescription': '从卡片进入单剧播放后隐藏左侧菜单。播放控件和自动清屏沿用现有逻辑，推荐页不受影响。',
 diff --git a/core/cmd/hongguotv/ui/locales/zh-TW.js b/core/cmd/hongguotv/ui/locales/zh-TW.js
-index 18c85d7..f8f60b5 100644
+index cbc2a05..ec85dfb 100644
 --- a/core/cmd/hongguotv/ui/locales/zh-TW.js
 +++ b/core/cmd/hongguotv/ui/locales/zh-TW.js
-@@ -527,4 +527,16 @@
+@@ -266,7 +266,9 @@
+   "settings.portraitBackgroundBlack": "黑色",
+   "settings.portraitBackgroundBlur": "動態模糊",
+-  "settings.danmakuSize": "彈幕字級",
+-  "settings.danmakuSizeDescription": "預設維持原有大小，最大可放大至 200%。表情與讚數同步放大。",
+-  "settings.danmakuSizePreview": "彈幕字級預覽",
++  "settings.danmakuSize": "彈幕字級與透明度",
++  "settings.danmakuSizeDescription": "透明度越高，彈幕越淡。文字、表情與讚數會一起調整。",
++  "settings.danmakuSizePreview": "彈幕效果預覽",
++  "settings.danmakuTransparencyCurrent": "彈幕透明度：{value}%",
++  "settings.danmakuOpaque": "0% 不透明",
+   "settings.danmakuSize100": "100% 預設",
+   "settings.danmakuSize125": "125% 較大",
+@@ -532,4 +534,16 @@
    "settings.sidebarExpanded": "展開顯示",
    "settings.sidebarIcons": "僅顯示圖標",
 +  "settings.uiScale": "介面比例",
@@ -832,6 +1122,171 @@ index 6f8944b..d2c0134 100644
 +    assert f"application-label:'{label}'" in badging
      signature = subprocess.check_output([str(tools / 'apksigner'), 'verify', '--verbose', '--print-certs', str(apk)], text=True)
      signer = re.findall(r'Signer #\d+ certificate SHA-256 digest: ([0-9a-f]+)', signature)
+diff --git a/tests/danmaku-size.test.cjs b/tests/danmaku-size.test.cjs
+index 360f5de..ae7a461 100644
+--- a/tests/danmaku-size.test.cjs
++++ b/tests/danmaku-size.test.cjs
+@@ -8,4 +8,5 @@ const source = fs.readFileSync(require.resolve('../core/cmd/hongguotv/ui/app.js'
+ const slice = (a,b) => source.slice(source.indexOf('  function '+a+'('), source.indexOf('  function '+b+'('));
+ const presets = [100,125,150,175,200];
++const transparency = [0,20,40,60,80];
+ function node(tag) {
+   const classes = new Set();
+@@ -23,9 +24,10 @@ function fixture({android=false,webos=false,saved={},fail=false}={}) {
+   const nodes={};
+   const buttons=presets.map(size=>{const b=node('button');b.attrs['data-size']=String(size);return b;});
++  const levels=transparency.map(level=>{const b=node('button');b.attrs['data-transparency']=String(level);return b;});
+   const video={};
+   const document={
+     createElement:node,createElementNS:(_,tag)=>node(tag),createTextNode:text=>Object.assign(node('#text'),{textContent:text}),
+     getElementById:id=>id==='hero-video'?video:nodes[id]||(nodes[id]=node('div')),
+-    querySelector:()=>node('button'),querySelectorAll:()=>buttons
++    querySelector:()=>node('button'),querySelectorAll:s=>s==='.danmaku-transparency-action'?levels:buttons
+   };
+   function write(value){writes++;if(fail)throw Error('storage full');stored=value;}
+@@ -37,5 +39,5 @@ function fixture({android=false,webos=false,saved={},fail=false}={}) {
+     playbackPreferences:{speed:1,volume:100,quality:'',danmaku:false,danmaku_region:'current',danmaku_size:100},
+     playbackSpeeds:[1,1.25,1.5,2],playbackSpeedAvailable:()=>true,showNotice:()=>notices++,
+-    uiText:(_,fallback,params)=>fallback.replace('{size}',params?params.size:''),
++    uiText:(_,fallback,params)=>fallback.replace(/\{(size|value)\}/g,(_,key)=>params[key]),
+     setPlaybackMuted:()=>{},updateDanmakuButton:()=>{},updatePlaybackControls:()=>{}
+   });
+@@ -44,7 +46,46 @@ function fixture({android=false,webos=false,saved={},fail=false}={}) {
+   c.restorePlaybackPreferences();c.initDanmakuSizeSettings();
+   return {c,buttons,nodes,video,choose:size=>buttons[presets.indexOf(size)].events.click(),
++    levels,fade:level=>levels[transparency.indexOf(level)].events.click(),
+     locale:()=>localeChange(),get saved(){return JSON.parse(stored);},get counts(){return {resets,ticks,writes,notices};}};
+ }
+
++test('transparency changes the preview and current lines in place, and persists independently of size',()=>{
++  const html=fs.readFileSync(require.resolve('../core/cmd/hongguotv/ui/index.html'),'utf8');
++  assert.deepEqual([...html.matchAll(/data-transparency="(\d+)" data-focus="danmaku-transparency-\1"/g)].map(m=>Number(m[1])),transparency);
++  for(const platform of [{},{android:true},{webos:true}]){
++    const f=fixture({...platform,saved:{danmaku:true,danmaku_size:175}});
++    const live=node('span');
++    f.nodes['danmaku-layer'].appendChild(live);
++    for(const value of [20,40,60,80,0]){
++      f.fade(value);
++      const opacity=String((100-value)/100);
++      assert.equal(live.style.opacity,opacity);
++      assert.equal(f.nodes['danmaku-size-preview'].children[0].style.opacity,opacity);
++      assert.equal(f.nodes['danmaku-transparency-state'].textContent,'弹幕透明度：'+value+'%');
++      assert.equal(f.saved.danmaku_transparency,value);
++      assert.equal(f.saved.danmaku,true);
++      assert.equal(f.saved.danmaku_size,175);
++      const restored=fixture({...platform,saved:f.saved});
++      assert.equal(restored.nodes['danmaku-size-preview'].children[0].style.opacity,opacity);
++      assert.deepEqual(restored.levels.filter(b=>b.attrs['aria-pressed']==='true').map(b=>b.attrs['data-transparency']),[String(value)]);
++      const before=f.counts.writes;f.fade(value);assert.equal(f.counts.writes,before);
++    }
++    assert.equal(f.counts.resets,0);assert.equal(f.counts.ticks,0);
++  }
++});
++
++test('invalid transparency defaults to opaque and failed changes preserve the saved appearance',()=>{
++  for(const value of [undefined,null,'40',-20,50,100,{},[]]){
++    const f=fixture({saved:{danmaku_transparency:value}});
++    assert.equal(f.c.playbackPreferences.danmaku_transparency,0);
++    assert.equal(f.nodes['danmaku-size-preview'].children[0].style.opacity,'1');
++  }
++  const f=fixture({saved:{danmaku_transparency:40},fail:true});
++  f.fade(80);
++  assert.equal(f.c.playbackPreferences.danmaku_transparency,40);
++  assert.equal(f.nodes['danmaku-size-preview'].children[0].style.opacity,'0.6');
++  assert.match(f.nodes['danmaku-transparency-state'].textContent,/未能保存/);
++});
++
+ test('only the five enlarged presets are accepted; old and malformed preferences keep 100%',()=>{
+   for(const value of [undefined,null,'200',0,50,99,101,201,Infinity,NaN,{},[]]){
+@@ -164,24 +205,78 @@ test('ordinary settings no longer expose or fetch a custom playback identity',()
+ });
+
+-test('the live emitter uses the chosen size and waits when a complete line cannot fit',()=>{
+-  const f=fixture({saved:{danmaku_size:200,danmaku_region:'quarter'}});
+-  const layer=f.nodes['danmaku-layer'];layer.clientHeight=60;layer.getBoundingClientRect=()=>({right:960});
+-  f.video.paused=false;f.video.currentTime=10;f.video.duration=60;
++function liveFixture(options) {
++  const f=fixture(options);
++  vm.runInContext(source.slice(source.indexOf('  var danmakuEnabled ='),source.indexOf('  var detailGeneration ='))+
++    slice('resetDanmaku','toggleDanmaku')+slice('tickDanmaku','pageMode'),f.c);
+   Object.assign(f.c,{
+     danmakuEnabled:true,activePlayback:{vid:'video',item:{series_id:'series'}},
+     isPlaybackPage:()=>true,applicationHidden:()=>false,applicationInBackground:false,
+-    danmakuWindow:0,danmakuBusy:false,danmakuLast:-1,danmakuLane:0,
+-    danmakuRows:[{text:'[捂脸]测试',likes:128,offset_ms:10000}],
+-    fetchData:()=>{throw Error('size selection must not resolve or download a video');}
++    URLSearchParams,danmakuWindow:0
+   });
+-  vm.runInContext(slice('tickDanmaku','pageMode'),f.c);
++  Object.assign(f.video,{paused:false,currentTime:1,duration:60});
++  return {...f,layer:f.nodes['danmaku-layer']};
++}
++
++test('dense TV windows are paced in real time and only measure height when ready to emit',()=>{
++  for(const platform of [{android:true},{webos:true}])for(const region of ['current','half','quarter'])for(const speed of [1,2]){
++    const {c,layer,video}=liveFixture({...platform,saved:{danmaku_region:region,danmaku_transparency:60,speed}});
++    let reads=0;
++    Object.defineProperty(layer,'clientHeight',{get(){reads++;return 300;}});
++    layer.getBoundingClientRect=()=>assert.fail('empty lanes need no animated geometry');
++    const limit=region==='half'?6:4;
++    c.tickDanmaku();
++    c.danmakuRows=Array.from({length:90},(_,i)=>({offset_ms:1000+i*300,text:'弹幕'+i}));
++    for(let ms=0;ms<=9500;ms+=50){
++      video.currentTime=1+ms*speed/1000;
++      c.tickDanmaku();
++      assert.equal(layer.children.length,Math.min(limit,1+Math.floor(ms*limit/9000)));
++    }
++    assert.equal(reads,limit);
++    assert.equal(layer.children[0].style.opacity,'0.4');
++    layer.children.shift();
++    c.tickDanmaku();
++    assert.equal(layer.children.length,limit);
++    assert.equal(reads,limit+1);
++  }
++});
++
++test('sort once per window, skip stale rows, and ignore requests from before a seek or episode change',async()=>{
++  const {c,layer,video}=liveFixture({android:true});
++  const pending=[];
++  c.fetchData=()=>new Promise(resolve=>pending.push(resolve));
++  Object.defineProperty(layer,'clientHeight',{get(){assert.ok(video.currentTime>=5);return 300;}});
++  const flush=()=>new Promise(resolve=>setImmediate(resolve));
++  c.resetDanmaku();c.tickDanmaku();
++  c.resetDanmaku();c.activePlayback.vid='next';c.tickDanmaku();
++  pending[1]({items:[{offset_ms:8000,text:'future'},{offset_ms:5000,text:'now'},{offset_ms:1000,text:'late'}]});
++  await flush();
++  pending[0]({items:[{offset_ms:5000,text:'old'}]});await flush();
++  video.currentTime=4;c.tickDanmaku();
++  video.currentTime=5;video.paused=true;c.tickDanmaku();
++  assert.equal(layer.children.length,0);
++  video.paused=false;c.tickDanmaku();
++  assert.equal(layer.children[0].children[0].textContent,'now');
++  video.currentTime=31;c.tickDanmaku();
++  pending[2]({items:[{offset_ms:31000,text:'next window'}]});await flush();c.tickDanmaku();
++  assert.equal(layer.children[1].children[0].textContent,'next window');
++  c.resetDanmaku();
++  assert.equal(layer.children.length,0);
++  assert.equal(c.danmakuNext,0);
++});
++
++test('the live emitter uses the chosen size and waits when a complete line cannot fit',()=>{
++  const f=liveFixture({saved:{danmaku_size:200,danmaku_region:'quarter'}});
++  const layer=f.layer;layer.clientHeight=60;layer.getBoundingClientRect=()=>({right:960});
++  f.video.currentTime=10;
++  f.c.danmakuRows=[{text:'[捂脸]测试',likes:128,offset_ms:10000}];
++  f.c.fetchData=()=>{throw Error('size selection must not resolve or download a video');};
+   f.c.tickDanmaku();
+   assert.equal(layer.children.length,0,'do not emit a clipped row or calculate a zero-lane modulo');
+-  assert.equal(f.c.danmakuRows[0].shown,undefined);
++  assert.equal(f.c.danmakuNext,0,'keep the pending line until it fits');
+   layer.clientHeight=160;f.c.tickDanmaku();
+   assert.equal(layer.children.length,1);
+   assert.equal(layer.children[0].style.fontSize,'44px');
+   assert.equal(layer.children[0].style.top,'0px');
+-  assert.equal(f.c.danmakuRows[0].shown,true);
++  assert.equal(f.c.danmakuNext,1,'consume the line once');
+   assert.equal(f.c.danmakuLast,10000);
+   layer.clientHeight=135;
 diff --git a/tests/native-player-units.test.cjs b/tests/native-player-units.test.cjs
 index 032f55b..2dd1134 100644
 --- a/tests/native-player-units.test.cjs
