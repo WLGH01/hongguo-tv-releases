@@ -2,11 +2,11 @@
   "schema": 1,
   "variant": "mpv",
   "package_name": "rocks.aston.hongguotv.mpv",
-  "version_code": 205,
-  "version_name": "0.2.205-tv.1",
+  "version_code": 206,
+  "version_name": "0.2.206-tv.1",
   "min_sdk": 23,
-  "size": 49491985,
-  "sha256": "7928e1f5cfb87efa2ecd48952736f0b3c8fd9201aa42da35a28e64794d1935bb",
-  "download_url": "https://github.com/WLGH01/hongguo-tv-releases/releases/download/v0.2.205-tv.1/hongguo-tv-mpv-0.2.205-tv.1.apk",
-  "release_notes": "Android TV 定制版 0.2.205-tv.1\n\n基于 aston314/hongguo-tv v0.2.205，由 WLGH01 独立签名。\n标准版和 MPV 版均支持「设置 → 界面与导航 → 界面比例」。优化播放时的诊断采样和下一集预加载。\n初次从其他签名切换时请先备份本地记录并卸载对应旧版，后续可通过应用内检查更新升级。\nMPV 版附带对应的第三方库源码及许可文件。"
+  "size": 49549329,
+  "sha256": "6c201f6003b278a32328805cb9a380784147cf8b7dd560409e27138b917a4539",
+  "download_url": "https://github.com/WLGH01/hongguo-tv-releases/releases/download/v0.2.206-tv.1/hongguo-tv-mpv-0.2.206-tv.1.apk",
+  "release_notes": "Android TV 定制版 0.2.206-tv.1\n\n基于 aston314/hongguo-tv v0.2.206，由 WLGH01 独立签名。\n标准版和 MPV 版均支持「设置 → 界面与导航 → 界面比例」。优化播放时的诊断采样和下一集预加载。\n减少密集弹幕的同屏数量和布局计算，可在「设置 → 弹幕 → 弹幕字号与透明度」调整透明度（0% 至 80%）。\n初次从其他签名切换时请先备份本地记录并卸载对应旧版，后续可通过应用内检查更新升级。\nMPV 版附带对应的第三方库源码及许可文件。"
 }
