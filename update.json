@@ -2,12 +2,11 @@
   "schema": 1,
   "variant": "standard",
   "package_name": "rocks.aston.hongguotv",
-  "version_code": 204,
-  "version_name": "0.2.205",
+  "version_code": 205,
+  "version_name": "0.2.205-tv.1",
   "min_sdk": 23,
-  "size": 31510169,
-  "sha256": "9f222a31d82e405878781f8aa55cd77400984c74e0a0267e2708c20e33fb09b9",
-  "download_url": "https://github.com/aston314/hongguo-tv-releases/releases/download/v0.2.205/hongguo-tv-0.2.205.apk",
-  "release_notes": "# 红果短剧 v0.2.205\n\n- TV 排行榜恢复页面内筛选与原展开/收起操作，选择后立即生效，不再使用弹窗。\n- 排行榜整行直接操作，精简「详情」「查看作品」重复按钮；保留播放过程中的选集详情，演员行可直接打开作品列表，待上线剧集仍可进入详情。\n- TV 排行榜列表紧凑化，首行与上方筛选区域、相邻行均预留焦点安全间距。\n- 排行榜、上新日历、预约及已读更新提醒统一淡灰色细描边，保留白色焦点框和未读粉色提示。\n- macOS、Windows、Linux 同步精简榜单操作；保留原桌面筛选方式和列表密度。webOS 随 TV 共享界面更新，仍为测试渠道。\n- 三种 Android 通用 APK 保留 ARM64、ARMv7 和 x86_64。",
-  "published_at": "2026-12-25T21:20:03.011886+00:00"
+  "size": 31526428,
+  "sha256": "9437b6fcfd3ffdb65c4882c48082a2f547ae47c4a6d556a6882edb5d516b1d91",
+  "download_url": "https://github.com/WLGH01/hongguo-tv-releases/releases/download/v0.2.205-tv.1/hongguo-tv-0.2.205-tv.1.apk",
+  "release_notes": "Android TV 定制版 0.2.205-tv.1\n\n基于 aston314/hongguo-tv v0.2.205，由 WLGH01 独立签名。\n标准版和 MPV 版均支持「设置 → 界面与导航 → 界面比例」。优化播放时的诊断采样和下一集预加载。\n初次从其他签名切换时请先备份本地记录并卸载对应旧版，后续可通过应用内检查更新升级。\nMPV 版附带对应的第三方库源码及许可文件。"
 }
