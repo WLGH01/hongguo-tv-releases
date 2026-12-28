@@ -2107,13 +2107,12 @@ index 371ee85..0238178 100644
 +  assert.deepEqual(requests.map(r => r.request.flush_progress), [false, true]);
 +});
 diff --git a/tests/native-player-units.test.cjs b/tests/native-player-units.test.cjs
-index 032f55b..2dd1134 100644
+index 00196c3..353ccb0 100644
 --- a/tests/native-player-units.test.cjs
 +++ b/tests/native-player-units.test.cjs
-@@ -1080,2 +1080,44 @@ test('optional portrait capture is bound to the active native source and never s
-   assert.equal(received.length,1);
+@@ -269,4 +269,46 @@ test('fixed native editions do not copy audio into the inactive HTML5 element on
  });
-+
+
 +test('Android prefetch measures only contiguous WebView data and ignores stale native samples', () => {
 +  const f = fixture();
 +  const video = f.document.getElementById('hero-video');
@@ -2155,6 +2154,9 @@ index 032f55b..2dd1134 100644
 +  c.activePlayback.presentation.waiting=true; tick(20);
 +  assert.equal(calls.length,4);
 +});
++
+ test('current native diagnostics reject persisted and delayed snapshots across loads and page reloads', () => {
+   for (const engine of ['webview_media3', 'mpv']) {
 diff --git a/tests/ui-scale.test.cjs b/tests/ui-scale.test.cjs
 new file mode 100644
 index 0000000..1f33a8c
