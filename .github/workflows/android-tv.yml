@@ -1,16 +1,11 @@
-name: Android TV auto release
+name: Android TV 手动拉取上游并发布
 on:
-  schedule:
-    - cron: '17 * * * *'
   workflow_dispatch:
     inputs:
       rebuild:
-        description: Publish another TV revision of the same upstream release
+        description: 上游稳定版未更新时，仍构建并发布新的 TV 修订版
         type: boolean
         default: false
-  push:
-    branches: [main]
-    paths: ['tv/**', '.github/workflows/android-tv.yml']
 permissions:
   contents: read
 concurrency:
