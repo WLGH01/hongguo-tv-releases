@@ -269,7 +269,7 @@ index 64602e2..8f2a080 100644
          UpdatePolicy.validate("app", 9, "0.2.7", 23, 100, sha, url, "app", 9, "0.2.7");
      }
 diff --git a/core/cmd/hongguotv/account.go b/core/cmd/hongguotv/account.go
-index ce17606..8b9639f 100644
+index 40e3125..a431045 100644
 --- a/core/cmd/hongguotv/account.go
 +++ b/core/cmd/hongguotv/account.go
 @@ -83,6 +83,11 @@ type accountManager struct {
@@ -335,15 +335,17 @@ index ce17606..8b9639f 100644
 +	m.progressError = false
  	m.lastSync = storeCloudLastSync(store)
  	m.signalSync()
-@@ -628,6 +647,8 @@ func (m *accountManager) logout() error {
- 	m.lastError = ""
+diff --git a/core/cmd/hongguotv/account_profiles.go b/core/cmd/hongguotv/account_profiles.go
+index 6cd9c03..0c1d6b9 100644
+--- a/core/cmd/hongguotv/account_profiles.go
++++ b/core/cmd/hongguotv/account_profiles.go
+@@ -100,4 +100,6 @@ func (m *accountManager) installSwitchedAccountLocked(disk accountDisk, store *libraryStore) {
  	m.syncing = false
 +	m.partialSync = false
  	m.syncQueued = false
  	m.syncError = ""
 +	m.progressError = false
  	m.lastSync = 0
- 	return nil
 diff --git a/core/cmd/hongguotv/cloud.go b/core/cmd/hongguotv/cloud.go
 index af406e5..08a1b32 100644
 --- a/core/cmd/hongguotv/cloud.go
@@ -1051,7 +1053,7 @@ index bbff3eb..d3db04d 100644
  .danmaku-emoji { display: inline-block; width: 1.15em; height: 1.15em; margin: 0 0.08em; vertical-align: -0.22em; }
  .danmaku-likes { display: inline-block; margin-left: 0.55em; padding: 0.12em 0.45em; border-radius: 1em; background: rgba(255, 255, 255, 0.12); color: #fff; font-size: 0.72em; line-height: 1.25; vertical-align: 0.05em; }
 diff --git a/core/cmd/hongguotv/ui/app.js b/core/cmd/hongguotv/ui/app.js
-index a8f1dd6..d66fd05 100644
+index bb2edc0..af810f5 100644
 --- a/core/cmd/hongguotv/ui/app.js
 +++ b/core/cmd/hongguotv/ui/app.js
 @@ -72,4 +72,5 @@
@@ -1101,9 +1103,9 @@ index a8f1dd6..d66fd05 100644
 +  var danmakuNext = 0;
    var danmakuWindow = -1;
    var danmakuBusy = false;
-@@ -573,5 +598,5 @@
-   });
+@@ -599,5 +624,5 @@
    var applicationInBackground = false;
+   var idlePrefetchBlockedUntil = 0;
 -  var playbackPreferences = { speed: 1, volume: 100, quality: '', danmaku: false, danmaku_region: 'current', danmaku_size: 100, prefetch_mode: 'full', portrait_background: 'black' };
 +  var playbackPreferences = { speed: 1, volume: 100, quality: '', danmaku: false, danmaku_region: 'current', danmaku_size: 100, danmaku_transparency: 0, prefetch_mode: 'full', portrait_background: 'black' };
    var episodePrefetchSettings = null;
@@ -1316,9 +1318,9 @@ index a8f1dd6..d66fd05 100644
 +      if (!native || playbackEngineName() !== 'mpv') return 'default';
        return typeof native.decoderMode === 'function' && native.decoderMode() === 'mpv_software' ? 'software' : 'auto';
      } catch (ignored) { return 'default'; }
-@@ -5699,4 +5766,20 @@
-     if (!playback) return;
-     var mode = typeof effectiveEpisodePrefetchMode === 'function' ? effectiveEpisodePrefetchMode() : 'range';
+@@ -6072,4 +6139,20 @@
+       if (playbackPreferences.webos_prefetch_count === 0) return;
+     }
 +    if (typeof androidShell !== 'undefined' && androidShell) {
 +      if (video.paused || video.ended || video.seeking || !playback.stableSince ||
 +          (playback.presentation && playback.presentation.waiting)) return;
@@ -2107,7 +2109,7 @@ index 371ee85..0238178 100644
 +  assert.deepEqual(requests.map(r => r.request.flush_progress), [false, true]);
 +});
 diff --git a/tests/native-player-units.test.cjs b/tests/native-player-units.test.cjs
-index 00196c3..353ccb0 100644
+index 9fe8833..65060cb 100644
 --- a/tests/native-player-units.test.cjs
 +++ b/tests/native-player-units.test.cjs
 @@ -269,4 +269,46 @@ test('fixed native editions do not copy audio into the inactive HTML5 element on
@@ -2139,7 +2141,7 @@ index 00196c3..353ccb0 100644
 +test('Android reserves bandwidth at playback speed, recovers, and allows a buffered ending', () => {
 +  const calls = [];
 +  const c = vm.createContext({
-+    androidShell:true, activePlayback:{started:true,stableSince:1,item:{series_id:'1'},generation:1,presentation:{}},
++    androidShell:true, webosShell:false, activePlayback:{started:true,stableSince:1,item:{series_id:'1'},generation:1,presentation:{}},
 +    episodePrefetch:{maybe(){calls.push('start')},cancelPending(mode){calls.push('stop '+mode)}},
 +    effectiveEpisodePrefetchMode:()=> 'full', playbackEngineName:()=> 'mpv',
 +    HongguoEpisodePrefetch:{prefetchThreshold:()=>12}, playbackPreferences:{},
