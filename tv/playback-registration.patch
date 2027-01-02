@@ -1,0 +1,144 @@
+diff --git a/core/cmd/hongguotv/minireel.go b/core/cmd/hongguotv/minireel.go
+index c3507ce..31cb200 100644
+--- a/core/cmd/hongguotv/minireel.go
++++ b/core/cmd/hongguotv/minireel.go
+@@ -1406,7 +1406,7 @@ func miniReelNativeOptionsWithIdentityCacheForContentType(ctx context.Context, v
+ }
+ 
+ func registerMiniReelPlaybackDevice() (miniReelDevice, error) {
+-	return registerMiniReelPlaybackDeviceAt(passportDeviceAPI)
++	return registerMiniReelPlaybackDeviceContext(context.Background())
+ }
+ 
+ func registerMiniReelPlaybackDeviceAt(deviceBase string) (miniReelDevice, error) {
+@@ -1414,7 +1414,31 @@ func registerMiniReelPlaybackDeviceAt(deviceBase string) (miniReelDevice, error)
+ }
+ 
+ func registerMiniReelPlaybackDeviceContext(ctx context.Context) (miniReelDevice, error) {
+-	return registerMiniReelPlaybackDeviceAtContext(ctx, passportDeviceAPI)
++	return registerPlaybackWithFallback(ctx, registerMiniReelPlaybackDeviceAtContext)
++}
++
++func registerPlaybackWithFallback(ctx context.Context, register func(context.Context, string) (miniReelDevice, error)) (miniReelDevice, error) {
++	// Keep anonymous playback registration within one deadline. Some DNS
++	// filters block the default host before any HTTP response is received.
++	ctx, cancel := context.WithTimeout(ctx, miniReelDeviceTimeout)
++	defer cancel()
++	device, err := register(ctx, passportDeviceAPI)
++	if err == nil {
++		return device, err
++	}
++	if ctx.Err() != nil {
++		return miniReelDevice{}, ctx.Err()
++	}
++	d := playbackPreparationDetails(err)
++	if d.Code != "DEVICE_REGISTER_FAILED" || d.HTTPStatus != nil {
++		return device, err
++	}
++	switch d.NetworkReason {
++	case "dns", "refused", "unreachable":
++		// Reuse only the existing alternate host, never another route's identity.
++		return register(ctx, miniReelSingleDeviceBase)
++	}
++	return device, err
+ }
+ 
+ func registerMiniReelPlaybackDeviceAtContext(ctx context.Context, deviceBase string) (miniReelDevice, error) {
+diff --git a/core/cmd/hongguotv/tv_registration_test.go b/core/cmd/hongguotv/tv_registration_test.go
+new file mode 100644
+index 0000000..4b9cb53
+--- /dev/null
++++ b/core/cmd/hongguotv/tv_registration_test.go
+@@ -0,0 +1,92 @@
++package main
++
++import (
++	"context"
++	"errors"
++	"testing"
++	"time"
++)
++
++func TestTVPlaybackRegistrationFallback(t *testing.T) {
++	for _, tc := range []struct {
++		name, reason       string
++		status             int
++		fallback, failBoth bool
++	}{
++		{name: "success"},
++		{name: "blocked DNS", reason: "dns", fallback: true},
++		{name: "refused", reason: "refused", fallback: true},
++		{name: "unreachable", reason: "unreachable", fallback: true},
++		{name: "both failed", reason: "dns", fallback: true, failBoth: true},
++		{name: "TLS", reason: "tls"},
++		{name: "timeout", reason: "timeout"},
++		{name: "HTTP error", status: 429},
++		{name: "read error", status: 200, reason: "dns"},
++		{name: "cancelled", reason: "dns"},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			ctx, cancel := context.WithCancel(context.Background())
++			defer cancel()
++			first := errors.New("primary failed")
++			second := errors.New("alternate failed")
++			var deadline time.Time
++			calls := 0
++			got, err := registerPlaybackWithFallback(ctx, func(c context.Context, base string) (miniReelDevice, error) {
++				calls++
++				until, ok := c.Deadline()
++				if !ok || time.Until(until) > miniReelDeviceTimeout {
++					t.Fatal("missing shared deadline")
++				}
++				if calls == 1 {
++					if base != passportDeviceAPI {
++						t.Fatal("wrong primary")
++					}
++					deadline = until
++					if tc.name == "success" {
++						return miniReelDevice{deviceID: "1"}, nil
++					}
++					if tc.name == "cancelled" {
++						cancel()
++					}
++					d := playbackPreparationDiagnostic{Code: "DEVICE_REGISTER_FAILED", Stage: "device_register", NetworkReason: tc.reason}
++					if tc.status != 0 {
++						d.HTTPStatus = &tc.status
++					}
++					return miniReelDevice{}, finishPlaybackPreparation(first, d, time.Now())
++				}
++				if calls != 2 || base != miniReelSingleDeviceBase || !deadline.Equal(until) {
++					t.Fatal("invalid fallback")
++				}
++				if tc.failBoth {
++					return miniReelDevice{}, second
++				}
++				return miniReelDevice{deviceID: "2"}, nil
++			})
++			if (calls == 2) != tc.fallback {
++				t.Fatalf("calls=%d", calls)
++			}
++			switch {
++			case tc.name == "success":
++				if err != nil || got.deviceID != "1" {
++					t.Fatal("lost primary result")
++				}
++			case tc.name == "cancelled":
++				if !errors.Is(err, context.Canceled) {
++					t.Fatal("lost cancellation")
++				}
++			case tc.failBoth:
++				if !errors.Is(err, second) {
++					t.Fatal("lost alternate error")
++				}
++			case tc.fallback:
++				if err != nil || got.deviceID != "2" {
++					t.Fatal("lost fallback result")
++				}
++			default:
++				if !errors.Is(err, first) {
++					t.Fatal("lost primary error")
++				}
++			}
++		})
++	}
++}

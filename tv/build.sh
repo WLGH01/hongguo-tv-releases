@@ -4,8 +4,9 @@ root=$PWD
 mkdir -p packages
 cd src
 grep -Fx "def appVersion = \"$UPSTREAM\"" android/app/build.gradle
-git apply --check ../tv/android.patch
-git apply ../tv/android.patch
+patches=(../tv/android.patch ../tv/playback-registration.patch)
+git apply --check "${patches[@]}"
+git apply "${patches[@]}"
 node --test tests/*.test.cjs > "$RUNNER_TEMP/tv-tests.log" || { grep -A30 '^not ok' "$RUNNER_TEMP/tv-tests.log"; exit 1; }
 tail -10 "$RUNNER_TEMP/tv-tests.log"
 go test ./core/...
