@@ -2,11 +2,11 @@
   "schema": 1,
   "variant": "mpv",
   "package_name": "rocks.aston.hongguotv.mpv",
-  "version_code": 211,
-  "version_name": "0.2.214-tv.1",
+  "version_code": 212,
+  "version_name": "0.2.218-tv.1",
   "min_sdk": 23,
-  "size": 49766417,
-  "sha256": "fd98d9dbaa5fdc221a2225e5fbe4719060d49be98bdeace2a77d49df92838658",
-  "download_url": "https://github.com/WLGH01/hongguo-tv-releases/releases/download/v0.2.214-tv.1/hongguo-tv-mpv-0.2.214-tv.1.apk",
-  "release_notes": "Android TV 定制版 0.2.214-tv.1\n\n基于 aston314/hongguo-tv v0.2.214，由 WLGH01 独立签名。\n标准版和 MPV 版仅保留「设置 → 界面与导航 → 界面比例」定制功能，提供 60% 至 115% 共 8 档，默认 100%。\n播放、弹幕、云同步和下一集预加载均沿用上游实现。\n旧版自定义的弹幕透明度不会自动迁移，请按需在「设置 → 弹幕 → 弹幕不透明度」重新选择。数值越低，弹幕越淡。\n初次从其他签名切换时请先备份本地记录并卸载对应旧版，后续可通过应用内检查更新升级。\nMPV 版附带对应的第三方库源码及许可文件。"
+  "size": 49782801,
+  "sha256": "fac82af82e50c61885ed1142394be29dac94332e27a351487ec8afbed3d5aebe",
+  "download_url": "https://github.com/WLGH01/hongguo-tv-releases/releases/download/v0.2.218-tv.1/hongguo-tv-mpv-0.2.218-tv.1.apk",
+  "release_notes": "Android TV 定制版 0.2.218-tv.1\n\n基于 aston314/hongguo-tv v0.2.218，由 WLGH01 独立签名。\n标准版和 MPV 版仅保留「设置 → 界面与导航 → 界面比例」定制功能，提供 60% 至 115% 共 8 档，默认 100%。\n播放、弹幕、云同步和下一集预加载均沿用上游实现。\n旧版自定义的弹幕透明度不会自动迁移，请按需在「设置 → 弹幕 → 弹幕不透明度」重新选择。数值越低，弹幕越淡。\n初次从其他签名切换时请先备份本地记录并卸载对应旧版，后续可通过应用内检查更新升级。\nMPV 版附带对应的第三方库源码及许可文件。"
 }
